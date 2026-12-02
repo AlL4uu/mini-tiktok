@@ -32,6 +32,18 @@ func main() {
 		log.Fatalf("Failed to connect to database: %v", err)
 	}
 
+	// 3. 注册路由
+	r := gin.Default()
+	r.GET("/health", func(ctx *gin.Context) {
+		ctx.JSON(200, gin.H{
+			"code": 0,
+			"msg":  "ok",
+		})
+	})
+
+	// 服务注册：secret 只在这里读一次
+	// - service：登录/注册签发 Token
+	// - middleware：弱/强鉴权验 Token（经 RegisterRoutes 注入，handler 不存 secret）
 	userRepo := repository.NewUserRepository(db)
 	userSvc := service.NewUserService(userRepo, config.Conf.JWT.Secret, 7*24*time.Hour)
 	userHandler := web.NewUserHandler(userSvc)
@@ -43,14 +55,6 @@ func main() {
 		userHandler,
 	)
 
-	// 3. 注册路由
-	r := gin.Default()
-	r.GET("/health", func(ctx *gin.Context) {
-		ctx.JSON(200, gin.H{
-			"code": 0,
-			"msg":  "ok",
-		})
-	})
 
 	// 4. 异步启动 HTTP 服务（带优雅停机）
 	srv := &http.Server{
