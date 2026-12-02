@@ -15,6 +15,7 @@ type Config struct {
 	Server ServerConfig `mapstructure:"server" validate:"required"`
 	JWT    JWTConfig    `mapstructure:"jwt"    validate:"required"`
 	Mysql  MysqlConfig  `mapstructure:"mysql"  validate:"required"`
+	Minio  MinioConfig  `mapstructure:"minio"  validate:"required"`
 }
 
 type ServerConfig struct {
@@ -31,6 +32,24 @@ type MysqlConfig struct {
 	Username string `mapstructure:"username" validate:"required"`
 	Password string `mapstructure:"password" validate:"required"`
 	Database string `mapstructure:"database" validate:"required"`
+}
+
+type MinioConfig struct {
+	Endpoint       string `mapstructure:"endpoint"         validate:"required"`
+	PublicEndpoint string `mapstructure:"public_endpoint"` // 可选；空则回落到 Endpoint（浏览器可访问的地址）
+	AccessKey      string `mapstructure:"access_key"       validate:"required"`
+	SecretKey      string `mapstructure:"secret_key"       validate:"required"`
+	Bucket         string `mapstructure:"bucket"           validate:"required"`
+	Region         string `mapstructure:"region"           validate:"required"`
+	SSL            bool   `mapstructure:"ssl"`
+}
+
+// PublicHost 返回拼到 play_url/cover_url 上的对外地址。
+func (m MinioConfig) PublicHost() string {
+	if m.PublicEndpoint != "" {
+		return m.PublicEndpoint
+	}
+	return m.Endpoint
 }
 
 // Init 加载并校验配置（支持 base 配置 + 环境覆盖 + 环境变量注入）
@@ -82,6 +101,14 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("mysql.host", "localhost")
 	v.SetDefault("mysql.port", 3306)
 	v.SetDefault("mysql.database", "tiktok_mvp")
+
+	v.SetDefault("minio.endpoint", "localhost:9000")
+	v.SetDefault("minio.public_endpoint", "")
+	v.SetDefault("minio.access_key", "admin")
+	v.SetDefault("minio.secret_key", "abcd1234")
+	v.SetDefault("minio.bucket", "tiktok-mvp")
+	v.SetDefault("minio.region", "us-east-1")
+	v.SetDefault("minio.ssl", false)
 }
 
 func (m *MysqlConfig) DSN() string {

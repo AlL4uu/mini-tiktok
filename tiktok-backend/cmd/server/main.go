@@ -7,6 +7,7 @@ import (
 	"mini-tiktok/config"
 	"mini-tiktok/internal/middleware"
 	"mini-tiktok/internal/pkg/database"
+	"mini-tiktok/internal/pkg/storage"
 	"mini-tiktok/internal/repository"
 	"mini-tiktok/internal/service"
 	"mini-tiktok/internal/web"
@@ -14,7 +15,6 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
-
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -41,6 +41,12 @@ func main() {
 		})
 	})
 
+	// 对象存储（视频投稿上传）
+	store, err := storage.NewMinIOStorage(context.Background(), config.Conf.Minio)
+	if err != nil {
+		log.Fatalf("Failed to init minio storage: %v", err)
+	}
+
 	// 服务注册：secret 只在这里读一次
 	// - service：登录/注册签发 Token
 	// - middleware：弱/强鉴权验 Token（经 RegisterRoutes 注入，handler 不存 secret）
@@ -48,11 +54,16 @@ func main() {
 	userSvc := service.NewUserService(userRepo, config.Conf.JWT.Secret, 7*24*time.Hour)
 	userHandler := web.NewUserHandler(userSvc)
 
+	videoRepo := repository.NewVideoRepository(db)
+	videoSvc := service.NewVideoService(store, videoRepo, userRepo)
+	videoHandler := web.NewVideoHandler(videoSvc)
+
 	web.InitRouter(
 		r,
 		middleware.AuthOptional(config.Conf.JWT.Secret),
 		middleware.AuthRequired(config.Conf.JWT.Secret),
 		userHandler,
+		videoHandler,
 	)
 
 

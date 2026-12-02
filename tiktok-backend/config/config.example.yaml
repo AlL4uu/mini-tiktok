@@ -10,3 +10,11 @@ mysql:
   username: ""
   password: ""
   database: ""
+
+minio:
+  endpoint: localhost:9000
+  access_key: "" 
+  secret_key: "" 
+  bucket: ""
+  region: us-east-1 
+  ssl: false 
