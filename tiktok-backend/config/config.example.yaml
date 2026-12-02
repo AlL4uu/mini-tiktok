@@ -1,6 +1,9 @@
 server:
   port: "8080"
 
+jwt:
+  secret: ""
+
 mysql:
   host: localhost
   port: 3306

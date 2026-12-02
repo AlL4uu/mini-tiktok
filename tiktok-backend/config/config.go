@@ -13,11 +13,16 @@ var Conf Config
 
 type Config struct {
 	Server ServerConfig `mapstructure:"server" validate:"required"`
+	JWT    JWTConfig    `mapstructure:"jwt"    validate:"required"`
 	Mysql  MysqlConfig  `mapstructure:"mysql"  validate:"required"`
 }
 
 type ServerConfig struct {
 	Port string `mapstructure:"port" validate:"required"`
+}
+
+type JWTConfig struct {
+	Secret string `mapstructure:"secret" validate:"required,min=32"`
 }
 
 type MysqlConfig struct {
@@ -72,6 +77,7 @@ func Init(configDir string) error {
 func setDefaults(v *viper.Viper) {
 	// 默认值只填写会阻塞启动的
 	v.SetDefault("server.port", "8080")
+	v.SetDefault("jwt.secret", "mini-tiktok-dev-secret-change-me")
 
 	v.SetDefault("mysql.host", "localhost")
 	v.SetDefault("mysql.port", 3306)

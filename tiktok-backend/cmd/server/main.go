@@ -5,7 +5,11 @@ import (
 	"errors"
 	"log"
 	"mini-tiktok/config"
+	"mini-tiktok/internal/middleware"
 	"mini-tiktok/internal/pkg/database"
+	"mini-tiktok/internal/repository"
+	"mini-tiktok/internal/service"
+	"mini-tiktok/internal/web"
 	"net/http"
 	"os"
 	"os/signal"
@@ -27,8 +31,18 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to connect to database: %v", err)
 	}
-	_ = db
-	
+
+	userRepo := repository.NewUserRepository(db)
+	userSvc := service.NewUserService(userRepo, config.Conf.JWT.Secret, 7*24*time.Hour)
+	userHandler := web.NewUserHandler(userSvc)
+
+	web.InitRouter(
+		r,
+		middleware.AuthOptional(config.Conf.JWT.Secret),
+		middleware.AuthRequired(config.Conf.JWT.Secret),
+		userHandler,
+	)
+
 	// 3. 注册路由
 	r := gin.Default()
 	r.GET("/health", func(ctx *gin.Context) {
