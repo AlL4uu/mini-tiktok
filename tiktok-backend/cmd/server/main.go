@@ -58,12 +58,17 @@ func main() {
 	videoSvc := service.NewVideoService(store, videoRepo, userRepo)
 	videoHandler := web.NewVideoHandler(videoSvc)
 
+	favRepo := repository.NewFavoriteRepository(db)
+	favSvc := service.NewFavoriteService(favRepo, videoRepo, userRepo)
+	favHandler := web.NewFavoriteHandler(favSvc)
+
 	web.InitRouter(
 		r,
 		middleware.AuthOptional(config.Conf.JWT.Secret),
 		middleware.AuthRequired(config.Conf.JWT.Secret),
 		userHandler,
 		videoHandler,
+		favHandler,
 	)
 
 
