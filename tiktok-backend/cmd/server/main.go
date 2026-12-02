@@ -5,7 +5,11 @@ import (
 	"errors"
 	"log"
 	"mini-tiktok/config"
+	"mini-tiktok/internal/middleware"
 	"mini-tiktok/internal/pkg/database"
+	"mini-tiktok/internal/repository"
+	"mini-tiktok/internal/service"
+	"mini-tiktok/internal/web"
 	"net/http"
 	"os"
 	"os/signal"
@@ -27,8 +31,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to connect to database: %v", err)
 	}
-	_ = db
-	
+
 	// 3. 注册路由
 	r := gin.Default()
 	r.GET("/health", func(ctx *gin.Context) {
@@ -37,6 +40,21 @@ func main() {
 			"msg":  "ok",
 		})
 	})
+
+	// 服务注册：secret 只在这里读一次
+	// - service：登录/注册签发 Token
+	// - middleware：弱/强鉴权验 Token（经 RegisterRoutes 注入，handler 不存 secret）
+	userRepo := repository.NewUserRepository(db)
+	userSvc := service.NewUserService(userRepo, config.Conf.JWT.Secret, 7*24*time.Hour)
+	userHandler := web.NewUserHandler(userSvc)
+
+	web.InitRouter(
+		r,
+		middleware.AuthOptional(config.Conf.JWT.Secret),
+		middleware.AuthRequired(config.Conf.JWT.Secret),
+		userHandler,
+	)
+
 
 	// 4. 异步启动 HTTP 服务（带优雅停机）
 	srv := &http.Server{
