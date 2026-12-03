@@ -1,0 +1,91 @@
+package repository
+
+import (
+	"context"
+	"errors"
+	"mini-tiktok/internal/model"
+
+	"gorm.io/gorm"
+)
+
+var (
+	ErrUserNotFound      = errors.New("user not found")
+	ErrDuplicateUsername = errors.New("duplicate username")
+)
+
+type UserRepository interface {
+	CreateUser(ctx context.Context, user *model.User) error
+	GetByUsername(ctx context.Context, username string) (*model.User, error)
+	GetByID(ctx context.Context, id uint64) (*model.User, error)
+	GetByIDs(ctx context.Context, ids []uint64) ([]*model.User, error)
+}
+
+// userRepository 用户表访问。
+type userRepository struct {
+	db *gorm.DB
+}
+
+func NewUserRepository(db *gorm.DB) UserRepository {
+	return &userRepository{
+		db: db,
+	}
+}
+
+// CreateUser 插入新用户，用户名冲突时返回 ErrDuplicateUsername。
+func (repo *userRepository) CreateUser(ctx context.Context, user *model.User) error {
+	// 1. 写入 users 表
+	err := repo.db.WithContext(ctx).Create(user).Error
+	if err != nil {
+		// 并发下两个请求都过了「查重」，第二个会被 uk_username 拦住（MySQL 1062）
+		if errors.Is(err, gorm.ErrDuplicatedKey) {
+			return ErrDuplicateUsername
+		}
+		return err
+	}
+	return nil
+}
+
+// GetByUsername 按用户名查询用户。
+func (repo *userRepository) GetByUsername(ctx context.Context, username string) (*model.User, error) {
+	var user model.User
+	// 1. 按 username 查唯一用户
+	res := repo.db.WithContext(ctx).
+		Where("username = ?", username).
+		First(&user)
+
+	if res.Error != nil {
+		// 2. 未找到映射为业务错误
+		if errors.Is(res.Error, gorm.ErrRecordNotFound) {
+			return nil, ErrUserNotFound
+		}
+		return nil, res.Error
+	}
+
+	return &user, nil
+}
+
+// GetByID 按主键查询用户。
+func (repo *userRepository) GetByID(ctx context.Context, id uint64) (*model.User, error) {
+	var user model.User
+	// 1. 按主键查询
+	res := repo.db.WithContext(ctx).First(&user, id)
+	if res.Error != nil {
+		// 2. 未找到映射为业务错误
+		if errors.Is(res.Error, gorm.ErrRecordNotFound) {
+			return nil, ErrUserNotFound
+		}
+		return nil, res.Error
+	}
+	return &user, nil
+}
+
+// GetByIDs 批量按 ID 查询用户。
+func (repo *userRepository) GetByIDs(ctx context.Context, ids []uint64) ([]*model.User, error) {
+	// 空列表直接返回，避免无效 IN ()
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	var users []*model.User
+	err := repo.db.WithContext(ctx).Where("id IN ?", ids).Find(&users).Error
+	return users, err
+}

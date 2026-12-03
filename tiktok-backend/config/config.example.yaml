@@ -1,0 +1,20 @@
+server:
+  port: "8080"
+
+jwt:
+  secret: ""
+
+mysql:
+  host: localhost
+  port: 3306
+  username: ""
+  password: ""
+  database: ""
+
+minio:
+  endpoint: localhost:9000
+  access_key: "" 
+  secret_key: "" 
+  bucket: ""
+  region: us-east-1 
+  ssl: false 
