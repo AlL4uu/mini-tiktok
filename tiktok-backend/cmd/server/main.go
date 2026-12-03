@@ -51,16 +51,19 @@ func main() {
 	// - service：登录/注册签发 Token
 	// - middleware：弱/强鉴权验 Token（经 RegisterRoutes 注入，handler 不存 secret）
 	userRepo := repository.NewUserRepository(db)
-	userSvc := service.NewUserService(userRepo, config.Conf.JWT.Secret, 7*24*time.Hour)
-	userHandler := web.NewUserHandler(userSvc)
-
 	videoRepo := repository.NewVideoRepository(db)
-	videoSvc := service.NewVideoService(store, videoRepo, userRepo)
-	videoHandler := web.NewVideoHandler(videoSvc)
-
 	favRepo := repository.NewFavoriteRepository(db)
+	followRepo := repository.NewRelationRepository(db)
+
+	userSvc := service.NewUserService(userRepo, config.Conf.JWT.Secret, 7*24*time.Hour)
+	videoSvc := service.NewVideoService(store, videoRepo, userRepo)
 	favSvc := service.NewFavoriteService(favRepo, videoRepo, userRepo)
+	followSvc := service.NewRelationService(followRepo, userRepo)
+
+	userHandler := web.NewUserHandler(userSvc)
+	videoHandler := web.NewVideoHandler(videoSvc)
 	favHandler := web.NewFavoriteHandler(favSvc)
+	followHdl := web.NewRelationHandler(followSvc)
 
 	web.InitRouter(
 		r,
@@ -69,8 +72,8 @@ func main() {
 		userHandler,
 		videoHandler,
 		favHandler,
+		followHdl,
 	)
-
 
 	// 4. 异步启动 HTTP 服务（带优雅停机）
 	srv := &http.Server{
