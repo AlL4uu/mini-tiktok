@@ -32,15 +32,6 @@ func main() {
 		log.Fatalf("Failed to connect to database: %v", err)
 	}
 
-	// 3. 注册路由
-	r := gin.Default()
-	r.GET("/health", func(ctx *gin.Context) {
-		ctx.JSON(200, gin.H{
-			"code": 0,
-			"msg":  "ok",
-		})
-	})
-
 	// 对象存储（视频投稿上传）
 	store, err := storage.NewMinIOStorage(context.Background(), config.Conf.Minio)
 	if err != nil {
@@ -54,16 +45,28 @@ func main() {
 	videoRepo := repository.NewVideoRepository(db)
 	favRepo := repository.NewFavoriteRepository(db)
 	followRepo := repository.NewRelationRepository(db)
+	commentRepo := repository.NewCommentRepository(db)
 
 	userSvc := service.NewUserService(userRepo, config.Conf.JWT.Secret, 7*24*time.Hour)
 	videoSvc := service.NewVideoService(store, videoRepo, userRepo)
 	favSvc := service.NewFavoriteService(favRepo, videoRepo, userRepo)
 	followSvc := service.NewRelationService(followRepo, userRepo)
+	commentSvc := service.NewCommentService(commentRepo, videoRepo, userRepo)
 
 	userHandler := web.NewUserHandler(userSvc)
 	videoHandler := web.NewVideoHandler(videoSvc)
 	favHandler := web.NewFavoriteHandler(favSvc)
 	followHdl := web.NewRelationHandler(followSvc)
+	commentHdl := web.NewCommentHandler(commentSvc)
+
+	// 3. 注册路由
+	r := gin.Default()
+	r.GET("/health", func(ctx *gin.Context) {
+		ctx.JSON(200, gin.H{
+			"code": 0,
+			"msg":  "ok",
+		})
+	})
 
 	web.InitRouter(
 		r,
@@ -73,6 +76,7 @@ func main() {
 		videoHandler,
 		favHandler,
 		followHdl,
+		commentHdl,
 	)
 
 	// 4. 异步启动 HTTP 服务（带优雅停机）
