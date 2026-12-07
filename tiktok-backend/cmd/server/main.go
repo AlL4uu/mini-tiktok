@@ -47,9 +47,9 @@ func main() {
 	followRepo := repository.NewRelationRepository(db)
 	commentRepo := repository.NewCommentRepository(db)
 
-	userSvc := service.NewUserService(userRepo, config.Conf.JWT.Secret, 7*24*time.Hour)
-	videoSvc := service.NewVideoService(store, videoRepo, userRepo)
-	favSvc := service.NewFavoriteService(favRepo, videoRepo, userRepo)
+	userSvc := service.NewUserService(userRepo, followRepo, config.Conf.JWT.Secret, 7*24*time.Hour)
+	videoSvc := service.NewVideoService(store, videoRepo, userRepo, favRepo, followRepo)
+	favSvc := service.NewFavoriteService(favRepo, videoRepo, userRepo, followRepo)
 	followSvc := service.NewRelationService(followRepo, userRepo)
 	commentSvc := service.NewCommentService(commentRepo, videoRepo, userRepo)
 

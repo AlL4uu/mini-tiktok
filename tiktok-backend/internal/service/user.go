@@ -31,7 +31,8 @@ type UserService interface {
 
 // userService 用户业务服务（注册/登录/资料）。
 type userService struct {
-	repo repository.UserRepository
+	repo       repository.UserRepository
+	followRepo repository.RelationRepository
 
 	jwtSecret string
 	tokenTTL  time.Duration
@@ -39,14 +40,15 @@ type userService struct {
 
 func NewUserService(
 	repo repository.UserRepository,
-
+	followRepo repository.RelationRepository,
 	jwtSecret string,
 	tokenTTL time.Duration,
 ) UserService {
 	return &userService{
-		repo:      repo,
-		jwtSecret: jwtSecret,
-		tokenTTL:  tokenTTL,
+		repo:       repo,
+		followRepo: followRepo,
+		jwtSecret:  jwtSecret,
+		tokenTTL:   tokenTTL,
 	}
 }
 
@@ -148,8 +150,11 @@ func (svc *userService) GetUserInfo(ctx context.Context, targetUserID, viewerUse
 		return nil, fmt.Errorf("get user by id error: %w", err)
 	}
 
-	// 3. 查询观众是否已关注该用户
-	isFollow := false
+	// 3. 查询观众是否已关注该用户（游客/空列表由仓库直接返回空 map）
+	followMap, err := svc.followRepo.GetFollowedUserIDs(ctx, viewerUserID, []uint64{targetUserID})
+	if err != nil {
+		return nil, fmt.Errorf("check follow status: %w", err)
+	}
 
 	// 4. 组装响应
 	return &dto.UserInfoResp{
@@ -159,6 +164,6 @@ func (svc *userService) GetUserInfo(ctx context.Context, targetUserID, viewerUse
 		FollowCount:    user.FollowCount,
 		FollowerCount:  user.FollowerCount,
 		TotalFavorited: user.TotalFavorited,
-		IsFollow:       isFollow, // 暂时默认false
+		IsFollow:       followMap[targetUserID],
 	}, nil
 }
