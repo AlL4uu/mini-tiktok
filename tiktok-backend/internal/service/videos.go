@@ -24,20 +24,30 @@ type VideoService interface {
 
 // videoService 视频业务服务（投稿/Feed/作品列表）；启动时探测 ffmpeg。
 type videoService struct {
-	store    storage.ObjectStorage
-	repo     repository.VideoRepository
-	userRepo repository.UserRepository
+	store      storage.ObjectStorage
+	repo       repository.VideoRepository
+	userRepo   repository.UserRepository
+	favRepo    repository.FavoriteRepository
+	followRepo repository.RelationRepository
 
 	hasFFmpeg bool // 启动时 LookPath 一次；未安装则跳过抽帧，避免每次白跑 exec
 }
 
-func NewVideoService(store storage.ObjectStorage, repo repository.VideoRepository, userRepo repository.UserRepository) VideoService {
+func NewVideoService(
+	store storage.ObjectStorage,
+	repo repository.VideoRepository,
+	userRepo repository.UserRepository,
+	favRepo repository.FavoriteRepository,
+	followRepo repository.RelationRepository,
+) VideoService {
 	_, err := exec.LookPath("ffmpeg")
 	return &videoService{
-		store:     store,
-		repo:      repo,
-		userRepo:  userRepo,
-		hasFFmpeg: err == nil,
+		store:      store,
+		repo:       repo,
+		userRepo:   userRepo,
+		favRepo:    favRepo,
+		followRepo: followRepo,
+		hasFFmpeg:  err == nil,
 	}
 }
 
@@ -138,8 +148,6 @@ func (s *videoService) PublishVideo(ctx context.Context, req dto.PublishReq) (*d
 
 // PublishList 返回指定作者的投稿列表。
 func (s *videoService) PublishList(ctx context.Context, authorID, viewerID uint64) ([]dto.VideoItem, error) {
-	_ = viewerID // 后续点赞/关注阶段再使用
-
 	// 1. 查询该作者的全部视频
 	videos, err := s.repo.GetVideosByAuthorID(ctx, authorID)
 	if err != nil {
@@ -152,18 +160,31 @@ func (s *videoService) PublishList(ctx context.Context, authorID, viewerID uint6
 		return nil, fmt.Errorf("get user by id: %w", err)
 	}
 
-	// 3. 组装 VideoItem 列表（is_favorite / is_follow 暂默认 false）
+	// 3. 批量查询观众点赞状态与对作者的关注状态
+	videoIDs := make([]uint64, 0, len(videos))
+	for _, v := range videos {
+		videoIDs = append(videoIDs, v.ID)
+	}
+	likedMap, err := s.favRepo.GetLikedVideoIDs(ctx, viewerID, videoIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list viewer likes: %w", err)
+	}
+	followMap, err := s.followRepo.GetFollowedUserIDs(ctx, viewerID, []uint64{authorID})
+	if err != nil {
+		return nil, fmt.Errorf("list viewer follows: %w", err)
+	}
+	isFollow := followMap[authorID]
+
+	// 4. 组装 VideoItem 列表
 	out := make([]dto.VideoItem, 0, len(videos))
 	for _, v := range videos {
-		out = append(out, toVideoItem(v, author, false, false))
+		out = append(out, toVideoItem(v, author, likedMap[v.ID], isFollow))
 	}
 	return out, nil
 }
 
 // Feed 按时间游标拉取推荐流，并批量填充作者信息。
 func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint64) (*dto.FeedResp, error) {
-	_ = viewerID // 后续点赞/关注阶段再使用
-
 	// 1. 确定时间游标；未传则从当前时间开始
 	cursor := time.Now()
 	if latestTime > 0 {
@@ -184,10 +205,12 @@ func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint
 		}, nil
 	}
 
-	// 3. 收集去重后的作者 ID，批量查用户，避免 N+1
+	// 3. 收集去重后的作者 ID / 视频 ID，批量查用户与关系，避免 N+1
 	authorIDs := make([]uint64, 0, len(videos))
+	videoIDs := make([]uint64, 0, len(videos))
 	seen := make(map[uint64]struct{}, len(videos))
 	for _, v := range videos {
+		videoIDs = append(videoIDs, v.ID)
 		if _, ok := seen[v.AuthorID]; ok {
 			continue
 		}
@@ -204,10 +227,19 @@ func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint
 		authorByID[u.ID] = u
 	}
 
-	// 4. 组装列表并计算下一页游标（is_favorite / is_follow 暂默认 false）
+	likedMap, err := s.favRepo.GetLikedVideoIDs(ctx, viewerID, videoIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list viewer likes: %w", err)
+	}
+	followMap, err := s.followRepo.GetFollowedUserIDs(ctx, viewerID, authorIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list viewer follows: %w", err)
+	}
+
+	// 4. 组装列表并计算下一页游标
 	out := make([]dto.VideoItem, 0, len(videos))
 	for _, v := range videos {
-		out = append(out, toVideoItem(v, authorByID[v.AuthorID], false, false))
+		out = append(out, toVideoItem(v, authorByID[v.AuthorID], likedMap[v.ID], followMap[v.AuthorID]))
 	}
 
 	return &dto.FeedResp{

@@ -19,20 +19,23 @@ type FavoriteService interface {
 
 // favoriteService 点赞业务服务（点赞/取消/喜欢列表）。
 type favoriteService struct {
-	favRepo   repository.FavoriteRepository
-	videoRepo repository.VideoRepository
-	userRepo  repository.UserRepository
+	favRepo    repository.FavoriteRepository
+	videoRepo  repository.VideoRepository
+	userRepo   repository.UserRepository
+	followRepo repository.RelationRepository
 }
 
 func NewFavoriteService(
 	favRepo repository.FavoriteRepository,
 	videoRepo repository.VideoRepository,
 	userRepo repository.UserRepository,
+	followRepo repository.RelationRepository,
 ) FavoriteService {
 	return &favoriteService{
-		favRepo:   favRepo,
-		videoRepo: videoRepo,
-		userRepo:  userRepo,
+		favRepo:    favRepo,
+		videoRepo:  videoRepo,
+		userRepo:   userRepo,
+		followRepo: followRepo,
 	}
 }
 
@@ -107,16 +110,20 @@ func (s *favoriteService) FavoriteList(ctx context.Context, targetUserID, viewer
 		authorByID[u.ID] = u
 	}
 
-	// 5. 批量查询观众对这些视频的点赞状态
+	// 5. 批量查询观众对这些视频的点赞状态、对作者的关注状态
 	likedMap, err := s.favRepo.GetLikedVideoIDs(ctx, viewerID, videoIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list viewer likes: %w", err)
 	}
+	followMap, err := s.followRepo.GetFollowedUserIDs(ctx, viewerID, authorIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list viewer follows: %w", err)
+	}
 
-	// 6. 组装 VideoItem 列表（is_follow 暂默认 false，关注模块未接入）
+	// 6. 组装 VideoItem 列表
 	out := make([]dto.VideoItem, 0, len(videos))
 	for _, v := range videos {
-		out = append(out, toVideoItem(v, authorByID[v.AuthorID], likedMap[v.ID], false))
+		out = append(out, toVideoItem(v, authorByID[v.AuthorID], likedMap[v.ID], followMap[v.AuthorID]))
 	}
 	return out, nil
 }
