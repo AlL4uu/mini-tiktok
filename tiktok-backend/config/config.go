@@ -15,6 +15,7 @@ type Config struct {
 	Server ServerConfig `mapstructure:"server" validate:"required"`
 	JWT    JWTConfig    `mapstructure:"jwt"    validate:"required"`
 	Mysql  MysqlConfig  `mapstructure:"mysql"  validate:"required"`
+	Redis  RedisConfig  `mapstructure:"redis"  validate:"required"`
 	Minio  MinioConfig  `mapstructure:"minio"  validate:"required"`
 }
 
@@ -32,6 +33,12 @@ type MysqlConfig struct {
 	Username string `mapstructure:"username" validate:"required"`
 	Password string `mapstructure:"password" validate:"required"`
 	Database string `mapstructure:"database" validate:"required"`
+}
+
+type RedisConfig struct {
+	Addr     string `mapstructure:"addr" vaildate:"required"`
+	Password string `mapstructure:"password"`
+	DB       int    `mapstructure:"db" vaildate:"gte=0"`
 }
 
 type MinioConfig struct {
@@ -101,6 +108,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("mysql.host", "localhost")
 	v.SetDefault("mysql.port", 3306)
 	v.SetDefault("mysql.database", "tiktok_mvp")
+
+	v.SetDefault("redis.addr", "localhost:6379")
+	v.SetDefault("redis.paaword", "")
+	v.SetDefault("redis.db", 0)
 
 	v.SetDefault("minio.endpoint", "localhost:9000")
 	v.SetDefault("minio.public_endpoint", "")

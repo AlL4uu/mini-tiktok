@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
 	"mini-tiktok/internal/model"
 	"mini-tiktok/internal/pkg/storage"
@@ -26,27 +27,26 @@ type VideoService interface {
 type videoService struct {
 	store      storage.ObjectStorage
 	repo       repository.VideoRepository
-	userRepo   repository.UserRepository
 	favRepo    repository.FavoriteRepository
 	followRepo repository.RelationRepository
-
-	hasFFmpeg bool // 启动时 LookPath 一次；未安装则跳过抽帧，避免每次白跑 exec
+	userCache  *cache.UserCache
+	hasFFmpeg  bool // 启动时 LookPath 一次；未安装则跳过抽帧，避免每次白跑 exec
 }
 
 func NewVideoService(
 	store storage.ObjectStorage,
 	repo repository.VideoRepository,
-	userRepo repository.UserRepository,
 	favRepo repository.FavoriteRepository,
 	followRepo repository.RelationRepository,
+	userCache *cache.UserCache,
 ) VideoService {
 	_, err := exec.LookPath("ffmpeg")
 	return &videoService{
 		store:      store,
 		repo:       repo,
-		userRepo:   userRepo,
 		favRepo:    favRepo,
 		followRepo: followRepo,
+		userCache:  userCache,
 		hasFFmpeg:  err == nil,
 	}
 }
@@ -146,7 +146,7 @@ func (s *videoService) PublishVideo(ctx context.Context, req dto.PublishReq) (*d
 	}, nil
 }
 
-// PublishList 返回指定作者的投稿列表。
+// PublishList 返回指定作者的投稿列表，并填充观众的点赞与关注状态。
 func (s *videoService) PublishList(ctx context.Context, authorID, viewerID uint64) ([]dto.VideoItem, error) {
 	// 1. 查询该作者的全部视频
 	videos, err := s.repo.GetVideosByAuthorID(ctx, authorID)
@@ -155,30 +155,35 @@ func (s *videoService) PublishList(ctx context.Context, authorID, viewerID uint6
 	}
 
 	// 2. 查询作者资料
-	author, err := s.userRepo.GetByID(ctx, authorID)
+	authorById, err := s.userCache.BatchGet(ctx, []uint64{authorID})
 	if err != nil {
 		return nil, fmt.Errorf("get user by id: %w", err)
 	}
 
-	// 3. 批量查询观众点赞状态与对作者的关注状态
+	// 3. 查询观众是否已点赞这些视频
 	videoIDs := make([]uint64, 0, len(videos))
 	for _, v := range videos {
 		videoIDs = append(videoIDs, v.ID)
 	}
-	likedMap, err := s.favRepo.GetLikedVideoIDs(ctx, viewerID, videoIDs)
+	favMap, err := s.favRepo.GetLikedVideoIDs(ctx, viewerID, videoIDs)
 	if err != nil {
-		return nil, fmt.Errorf("list viewer likes: %w", err)
+		return nil, fmt.Errorf("get favorite state: %w", err)
 	}
+
+	// 4. 查询观众是否已关注该作者
 	followMap, err := s.followRepo.GetFollowedUserIDs(ctx, viewerID, []uint64{authorID})
 	if err != nil {
-		return nil, fmt.Errorf("list viewer follows: %w", err)
+		return nil, fmt.Errorf("get follow state: %w", err)
 	}
-	isFollow := followMap[authorID]
 
-	// 4. 组装 VideoItem 列表
+	// 5. 组装 VideoItem 列表
 	out := make([]dto.VideoItem, 0, len(videos))
 	for _, v := range videos {
-		out = append(out, toVideoItem(v, author, likedMap[v.ID], isFollow))
+		var userProfile *cache.UserProfileCache
+		if p, ok := authorById[v.AuthorID]; ok {
+			userProfile = &p
+		}
+		out = append(out, toVideoItem(v, userProfile, favMap[v.ID], followMap[v.AuthorID]))
 	}
 	return out, nil
 }
@@ -218,13 +223,9 @@ func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint
 		authorIDs = append(authorIDs, v.AuthorID)
 	}
 
-	authors, err := s.userRepo.GetByIDs(ctx, authorIDs)
+	authorByID, err := s.userCache.BatchGet(ctx, authorIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list feed authors: %w", err)
-	}
-	authorByID := make(map[uint64]*model.User, len(authors))
-	for _, u := range authors {
-		authorByID[u.ID] = u
 	}
 
 	likedMap, err := s.favRepo.GetLikedVideoIDs(ctx, viewerID, videoIDs)
@@ -239,7 +240,11 @@ func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint
 	// 4. 组装列表并计算下一页游标
 	out := make([]dto.VideoItem, 0, len(videos))
 	for _, v := range videos {
-		out = append(out, toVideoItem(v, authorByID[v.AuthorID], likedMap[v.ID], followMap[v.AuthorID]))
+		var userProfile *cache.UserProfileCache
+		if p, ok := authorByID[v.AuthorID]; ok {
+			userProfile = &p
+		}
+		out = append(out, toVideoItem(v, userProfile, likedMap[v.ID], followMap[v.AuthorID]))
 	}
 
 	return &dto.FeedResp{
@@ -252,7 +257,7 @@ func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint
 // ======================================== 辅助函数 ========================================
 
 // toVideoItem 将视频与作者资料组装为前端所需的 VideoItem。
-func toVideoItem(v *model.Video, author *model.User, liked, isFollow bool) dto.VideoItem {
+func toVideoItem(v *model.Video, author *cache.UserProfileCache, liked, isFollow bool) dto.VideoItem {
 	item := dto.VideoItem{
 		ID:            v.ID,
 		Author:        dto.VideoAuthor{ID: v.AuthorID},
@@ -266,13 +271,10 @@ func toVideoItem(v *model.Video, author *model.User, liked, isFollow bool) dto.V
 	}
 	if author != nil {
 		item.Author = dto.VideoAuthor{
-			ID:             author.ID,
-			Username:       author.Username,
-			Avatar:         author.Avatar,
-			FollowCount:    author.FollowCount,
-			FollowerCount:  author.FollowerCount,
-			TotalFavorited: author.TotalFavorited,
-			IsFollow:       isFollow,
+			ID:       author.ID,
+			Username: author.Username,
+			Avatar:   author.Avatar,
+			IsFollow: isFollow,
 		}
 	}
 	return item

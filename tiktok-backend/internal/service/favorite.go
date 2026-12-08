@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
-	"mini-tiktok/internal/model"
 	"mini-tiktok/internal/repository"
 )
 
+// ErrVideoNotFound 目标视频不存在（点赞/评论共用）。
 var ErrVideoNotFound = errors.New("video not found")
 
 type FavoriteService interface {
@@ -20,22 +21,22 @@ type FavoriteService interface {
 // favoriteService 点赞业务服务（点赞/取消/喜欢列表）。
 type favoriteService struct {
 	favRepo    repository.FavoriteRepository
-	videoRepo  repository.VideoRepository
-	userRepo   repository.UserRepository
 	followRepo repository.RelationRepository
+	userCache  *cache.UserCache
+	videoCache *cache.VideoCache
 }
 
 func NewFavoriteService(
 	favRepo repository.FavoriteRepository,
-	videoRepo repository.VideoRepository,
-	userRepo repository.UserRepository,
 	followRepo repository.RelationRepository,
+	userCache *cache.UserCache,
+	videoCache *cache.VideoCache,
 ) FavoriteService {
 	return &favoriteService{
 		favRepo:    favRepo,
-		videoRepo:  videoRepo,
-		userRepo:   userRepo,
 		followRepo: followRepo,
+		userCache:  userCache,
+		videoCache: videoCache,
 	}
 }
 
@@ -46,13 +47,14 @@ func (s *favoriteService) FavoriteAction(ctx context.Context, userID uint64, req
 		return fmt.Errorf("invalid favorite request")
 	}
 
-	// 2. 确认视频存在并取得作者 ID（计数联动需要）
-	video, err := s.videoRepo.GetVideoByID(ctx, req.VideoID)
+	// 2. 旁路缓存确认视频存在并取作者 ID（计数联动需要）
+	videos, err := s.videoCache.BatchGet(ctx, []uint64{req.VideoID})
 	if err != nil {
-		if errors.Is(err, repository.ErrVideoNotFound) {
-			return ErrVideoNotFound
-		}
 		return fmt.Errorf("get video: %w", err)
+	}
+	video, ok := videos[req.VideoID]
+	if !ok {
+		return ErrVideoNotFound
 	}
 
 	// 3. 按 action_type 分发点赞 / 取消点赞
@@ -101,13 +103,9 @@ func (s *favoriteService) FavoriteList(ctx context.Context, targetUserID, viewer
 	}
 
 	// 4. 批量查作者资料
-	authors, err := s.userRepo.GetByIDs(ctx, authorIDs)
+	authorById, err := s.userCache.BatchGet(ctx, authorIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list authors: %w", err)
-	}
-	authorByID := make(map[uint64]*model.User, len(authors))
-	for _, u := range authors {
-		authorByID[u.ID] = u
 	}
 
 	// 5. 批量查询观众对这些视频的点赞状态、对作者的关注状态
@@ -123,7 +121,11 @@ func (s *favoriteService) FavoriteList(ctx context.Context, targetUserID, viewer
 	// 6. 组装 VideoItem 列表
 	out := make([]dto.VideoItem, 0, len(videos))
 	for _, v := range videos {
-		out = append(out, toVideoItem(v, authorByID[v.AuthorID], likedMap[v.ID], followMap[v.AuthorID]))
+		var userProfile *cache.UserProfileCache
+		if p, ok := authorById[v.AuthorID]; ok {
+			userProfile = &p
+		}
+		out = append(out, toVideoItem(v, userProfile, likedMap[v.ID], followMap[v.AuthorID]))
 	}
 	return out, nil
 }

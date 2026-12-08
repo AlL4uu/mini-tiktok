@@ -20,5 +20,16 @@ services:
       retries: 20
       start_period: 15s
 
+  redis:
+    image: redis:7-alpine
+    container_name: tiktok_redis
+    restart: always
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    
+
 volumes:
   mysql_data:
+  redis_data:

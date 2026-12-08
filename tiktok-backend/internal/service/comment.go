@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
 	"mini-tiktok/internal/model"
 	"mini-tiktok/internal/repository"
@@ -30,19 +31,19 @@ type CommentService interface {
 // commentService 评论业务服务（发表/删除/列表）。
 type commentService struct {
 	commentRepo repository.CommentRepository
-	videoRepo   repository.VideoRepository
-	userRepo    repository.UserRepository
+	userCache   *cache.UserCache
+	videoCache  *cache.VideoCache
 }
 
 func NewCommentService(
 	commentRepo repository.CommentRepository,
-	videoRepo repository.VideoRepository,
-	userRepo repository.UserRepository,
+	userCache *cache.UserCache,
+	videoCache *cache.VideoCache,
 ) CommentService {
 	return &commentService{
 		commentRepo: commentRepo,
-		videoRepo:   videoRepo,
-		userRepo:    userRepo,
+		userCache:   userCache,
+		videoCache:  videoCache,
 	}
 }
 
@@ -73,20 +74,20 @@ func (s *commentService) CommentList(ctx context.Context, videoID uint64) ([]dto
 		userIDs = append(userIDs, c.UserID)
 	}
 
-	// 4. 批量查评论者资料
-	users, err := s.userRepo.GetByIDs(ctx, userIDs)
+	// 4. 批量查评论者静态资料（旁路缓存）
+	userByID, err := s.userCache.BatchGet(ctx, userIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list commenters: %w", err)
-	}
-	userByID := make(map[uint64]*model.User, len(users))
-	for _, u := range users {
-		userByID[u.ID] = u
 	}
 
 	// 5. 组装评论项列表
 	out := make([]dto.CommentItem, 0, len(comments))
 	for _, c := range comments {
-		out = append(out, toCommentItem(c, userByID[c.UserID]))
+		var profile *cache.UserProfileCache
+		if p, ok := userByID[c.UserID]; ok {
+			profile = &p
+		}
+		out = append(out, toCommentItem(c, profile))
 	}
 	return out, nil
 }
@@ -98,12 +99,13 @@ func (s *commentService) CommentAction(ctx context.Context, userID uint64, req *
 		return nil, fmt.Errorf("invalid comment request")
 	}
 
-	// 2. 确认目标视频存在
-	if _, err := s.videoRepo.GetVideoByID(ctx, req.VideoID); err != nil {
-		if errors.Is(err, repository.ErrVideoNotFound) {
-			return nil, ErrVideoNotFound
-		}
+	// 2. 旁路缓存确认目标视频存在
+	videos, err := s.videoCache.BatchGet(ctx, []uint64{req.VideoID})
+	if err != nil {
 		return nil, fmt.Errorf("get video: %w", err)
+	}
+	if _, ok := videos[req.VideoID]; !ok {
+		return nil, ErrVideoNotFound
 	}
 
 	// 3. 按 action_type 分发创建 / 删除
@@ -133,11 +135,15 @@ func (s *commentService) create(ctx context.Context, userID uint64, req *dto.Com
 	}
 
 	// 3. 查询评论者资料并组装返回项
-	user, err := s.userRepo.GetByID(ctx, userID)
-	if err != nil && !errors.Is(err, repository.ErrUserNotFound) {
+	profiles, err := s.userCache.BatchGet(ctx, []uint64{userID})
+	if err != nil {
 		return nil, fmt.Errorf("get commenter: %w", err)
 	}
-	item := toCommentItem(c, user)
+	var profile *cache.UserProfileCache
+	if p, ok := profiles[userID]; ok {
+		profile = &p
+	}
+	item := toCommentItem(c, profile)
 	return &item, nil
 }
 
@@ -159,7 +165,7 @@ func (s *commentService) delete(ctx context.Context, userID uint64, req *dto.Com
 }
 
 // toCommentItem 将评论与用户静态资料组装为 CommentItem；用户缺失时用占位信息。
-func toCommentItem(c *model.Comment, u *model.User) dto.CommentItem {
+func toCommentItem(c *model.Comment, u *cache.UserProfileCache) dto.CommentItem {
 	item := dto.CommentItem{
 		ID:        c.ID,
 		VideoID:   c.VideoID,
