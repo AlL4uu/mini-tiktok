@@ -5,8 +5,10 @@ import (
 	"errors"
 	"log"
 	"mini-tiktok/config"
+	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/middleware"
 	"mini-tiktok/internal/pkg/database"
+	redispkg "mini-tiktok/internal/pkg/redis"
 	"mini-tiktok/internal/pkg/storage"
 	"mini-tiktok/internal/repository"
 	"mini-tiktok/internal/service"
@@ -26,10 +28,18 @@ func main() {
 		log.Fatalf("Failed to init config: %v", err)
 	}
 
+	bootCtx := context.Background()
+
 	// 2. 再连接数据库（池配置 / TranslateError / Ping 收口在 database 包）
 	db, err := database.InitMySQL(config.Conf.Mysql.DSN())
 	if err != nil {
 		log.Fatalf("Failed to connect to database: %v", err)
+	}
+
+	// 3. 连接 redis
+	rdb, err := redispkg.InitRedis(bootCtx, config.Conf.Redis)
+	if err != nil {
+		log.Fatalf("Failed to connect to redis: %v", err)
 	}
 
 	// 对象存储（视频投稿上传）
@@ -47,11 +57,14 @@ func main() {
 	followRepo := repository.NewRelationRepository(db)
 	commentRepo := repository.NewCommentRepository(db)
 
-	userSvc := service.NewUserService(userRepo, followRepo, config.Conf.JWT.Secret, 7*24*time.Hour)
-	videoSvc := service.NewVideoService(store, videoRepo, userRepo, favRepo, followRepo)
-	favSvc := service.NewFavoriteService(favRepo, videoRepo, userRepo, followRepo)
-	followSvc := service.NewRelationService(followRepo, userRepo)
-	commentSvc := service.NewCommentService(commentRepo, videoRepo, userRepo)
+	userCache := cache.NewUserCache(rdb, userRepo.GetByIDs)
+	videoCache := cache.NewVideoCache(rdb, videoRepo.GetVideosByIDs)
+
+	userSvc := service.NewUserService(userRepo, followRepo, userCache, config.Conf.JWT.Secret, 7*24*time.Hour)
+	videoSvc := service.NewVideoService(store, videoRepo, favRepo, followRepo, userCache)
+	favSvc := service.NewFavoriteService(favRepo, followRepo, userCache, videoCache)
+	followSvc := service.NewRelationService(followRepo, userRepo, userCache)
+	commentSvc := service.NewCommentService(commentRepo, userCache, videoCache)
 
 	userHandler := web.NewUserHandler(userSvc)
 	videoHandler := web.NewVideoHandler(videoSvc)
@@ -72,11 +85,8 @@ func main() {
 		r,
 		middleware.AuthOptional(config.Conf.JWT.Secret),
 		middleware.AuthRequired(config.Conf.JWT.Secret),
-		userHandler,
-		videoHandler,
-		favHandler,
-		followHdl,
-		commentHdl,
+		userHandler, videoHandler, favHandler,
+		followHdl, commentHdl,
 	)
 
 	// 4. 异步启动 HTTP 服务（带优雅停机）

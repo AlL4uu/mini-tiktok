@@ -11,6 +11,11 @@ mysql:
   password: ""
   database: ""
 
+redis:
+  addr: localhost:6379
+  password: ""
+  db: 0
+
 minio:
   endpoint: localhost:9000
   access_key: "" 

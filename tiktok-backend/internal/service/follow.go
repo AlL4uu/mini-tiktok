@@ -4,8 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
-	"mini-tiktok/internal/model"
 	"mini-tiktok/internal/repository"
 )
 
@@ -21,12 +21,14 @@ type RelationService interface {
 type relationService struct {
 	followRepo repository.RelationRepository
 	userRepo   repository.UserRepository
+	userCache  *cache.UserCache
 }
 
-func NewRelationService(followRepo repository.RelationRepository, userRepo repository.UserRepository) RelationService {
+func NewRelationService(followRepo repository.RelationRepository, userRepo repository.UserRepository, userCache *cache.UserCache) RelationService {
 	return &relationService{
 		followRepo: followRepo,
 		userRepo:   userRepo,
+		userCache:  userCache,
 	}
 }
 
@@ -106,14 +108,9 @@ func (s *relationService) assembleUserList(ctx context.Context, orderedIDs []uin
 	}
 
 	// 1. 一行拿齐用户头像/昵称
-	users, err := s.userRepo.GetByIDs(ctx, orderedIDs)
+	userByID, err := s.userCache.BatchGet(ctx, orderedIDs)
 	if err != nil {
 		return nil, err
-	}
-
-	userByID := make(map[uint64]*model.User, len(users))
-	for _, u := range users {
-		userByID[u.ID] = u
 	}
 
 	// 2. 批量查询观众对这些用户的关注状态
