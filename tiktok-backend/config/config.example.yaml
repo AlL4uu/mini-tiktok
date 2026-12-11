@@ -3,6 +3,7 @@ server:
 
 jwt:
   secret: ""
+  ttl: 0
 
 mysql:
   host: localhost

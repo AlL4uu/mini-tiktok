@@ -12,6 +12,12 @@ type LoginReq struct {
 	Password string `json:"password" binding:"required"`
 }
 
+// ChangePasswordReq 修改密码请求体（成功后踢全端，需重新登录）。
+type ChangePasswordReq struct {
+	OldPassword string `json:"old_password" binding:"required,min=6,max=32"`
+	NewPassword string `json:"new_password" binding:"required,min=6,max=32"`
+}
+
 // AuthResp 注册和登录共用这一个返回结构（契约里都是 user_id + token）
 type AuthResp struct {
 	UserID uint64 `json:"user_id"`

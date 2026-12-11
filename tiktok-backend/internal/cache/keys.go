@@ -7,7 +7,9 @@ import (
 )
 
 const (
-	nullMarker = "NULL"
+	nullMarker        = "NULL"
+	authSessionKeyFmt     = "auth:sess:%d:%s" // 登录会话：userID + jti
+	authSessionPatternFmt = "auth:sess:%d:*"  // 某用户全部会话（改密踢全端 SCAN）
 
 	userInfoKeyFmt  = "user:info:%d"
 	videoInfoKeyFmt = "video:info:%d"
@@ -16,6 +18,16 @@ const (
 	defaultNullTTL = 2 * time.Minute
 	defaultJitter  = 5 * time.Minute
 )
+
+// authSessionKey 登录会话白名单：auth:sess:{userID}:{jti}
+func authSessionKey(userID uint64, jti string) string {
+	return fmt.Sprintf(authSessionKeyFmt, userID, jti)
+}
+
+// authSessionPattern 某用户全部会话：auth:sess:{userID}:*
+func authSessionPattern(userID uint64) string {
+	return fmt.Sprintf(authSessionPatternFmt, userID)
+}
 
 func userInfoKey(userID uint64) string {
 	return fmt.Sprintf(userInfoKeyFmt, userID)
