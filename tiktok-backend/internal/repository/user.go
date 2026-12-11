@@ -18,6 +18,7 @@ type UserRepository interface {
 	GetByUsername(ctx context.Context, username string) (*model.User, error)
 	GetByID(ctx context.Context, id uint64) (*model.User, error)
 	GetByIDs(ctx context.Context, ids []uint64) ([]*model.User, error)
+	UpdatePasswordHash(ctx context.Context, userID uint64, passwordHash string) error
 }
 
 // userRepository 用户表访问。
@@ -88,4 +89,19 @@ func (repo *userRepository) GetByIDs(ctx context.Context, ids []uint64) ([]*mode
 	var users []*model.User
 	err := repo.db.WithContext(ctx).Where("id IN ?", ids).Find(&users).Error
 	return users, err
+}
+
+// UpdatePasswordHash 更新用户密码哈希；影响行数为 0 时视为用户不存在。
+func (repo *userRepository) UpdatePasswordHash(ctx context.Context, userID uint64, passwordHash string) error {
+	res := repo.db.WithContext(ctx).
+		Model(&model.User{}).
+		Where("id = ?", userID).
+		Update("password_hash", passwordHash)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrUserNotFound
+	}
+	return nil
 }

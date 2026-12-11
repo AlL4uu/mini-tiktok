@@ -31,6 +31,9 @@ func (h *UserHandler) RegisterRoutes(g *RouteGroups) {
 
 	// 弱鉴权接口
 	g.Optional.GET("/user/info", h.UserInfo)
+	// 强鉴权：登出 / 改密（改密踢全端）
+	g.Required.POST("/user/logout", h.Logout)
+	g.Required.POST("/user/password", h.ChangePassword)
 }
 
 // Register 处理用户注册请求。
@@ -87,6 +90,58 @@ func (h *UserHandler) Login(ctx *gin.Context) {
 
 	// 3. 返回登录结果
 	response.OK(ctx, resp)
+}
+
+// Logout 吊销当前 Token 对应的 Redis 会话。
+func (h *UserHandler) Logout(ctx *gin.Context) {
+	userID, ok := middleware.CurrentUserID(ctx)
+	if !ok {
+		response.Fail(ctx, response.CodeUnauthorized, "未登录或 Token 无效/过期")
+		return
+	}
+	jti, ok := middleware.CurrentJTI(ctx)
+	if !ok {
+		response.Fail(ctx, response.CodeUnauthorized, "未登录或 Token 无效/过期")
+		return
+	}
+
+	if err := h.svc.LogoutUser(ctx.Request.Context(), userID, jti); err != nil {
+		response.Fail(ctx, response.CodeServerError, "系统繁忙，请稍后再试")
+		return
+	}
+	response.OK(ctx, nil)
+}
+
+// ChangePassword 修改密码并踢全端（所有旧 Token 立即失效）。
+func (h *UserHandler) ChangePassword(ctx *gin.Context) {
+	userID, ok := middleware.CurrentUserID(ctx)
+	if !ok {
+		response.Fail(ctx, response.CodeUnauthorized, "未登录或 Token 无效/过期")
+		return
+	}
+
+	var req dto.ChangePasswordReq
+	if err := ctx.ShouldBindJSON(&req); err != nil {
+		response.Fail(ctx, response.CodeInvalidParam, "旧密码/新密码格式不正确(6-32位)")
+		return
+	}
+
+	if err := h.svc.ChangePassword(ctx.Request.Context(), userID, &req); err != nil {
+		switch {
+		case errors.Is(err, service.ErrWrongOldPassword):
+			response.Fail(ctx, response.CodeAuthFailed, "旧密码错误")
+		case errors.Is(err, service.ErrSamePassword):
+			response.Fail(ctx, response.CodeInvalidParam, "新密码不能与旧密码相同")
+		case errors.Is(err, service.ErrUserAndPwdRequired):
+			response.Fail(ctx, response.CodeInvalidParam, "旧密码和新密码不能为空")
+		case errors.Is(err, service.ErrUserNotFound):
+			response.Fail(ctx, response.CodeNotFound, "用户不存在")
+		default:
+			response.Fail(ctx, response.CodeServerError, "系统繁忙，请稍后再试")
+		}
+		return
+	}
+	response.OK(ctx, nil)
 }
 
 // UserInfo 查询用户资料（可查自己或指定 user_id）。

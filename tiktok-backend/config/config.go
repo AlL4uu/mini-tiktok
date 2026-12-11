@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/go-playground/validator/v10"
 	"github.com/spf13/viper"
@@ -24,7 +25,8 @@ type ServerConfig struct {
 }
 
 type JWTConfig struct {
-	Secret string `mapstructure:"secret" validate:"required,min=32"`
+	Secret string        `mapstructure:"secret" validate:"required,min=32"`
+	TTL    time.Duration `mapstructure:"ttl" validate:"required,min=1s"`
 }
 
 type MysqlConfig struct {
@@ -36,9 +38,9 @@ type MysqlConfig struct {
 }
 
 type RedisConfig struct {
-	Addr     string `mapstructure:"addr" vaildate:"required"`
+	Addr     string `mapstructure:"addr" validate:"required"`
 	Password string `mapstructure:"password"`
-	DB       int    `mapstructure:"db" vaildate:"gte=0"`
+	DB       int    `mapstructure:"db" validate:"gte=0"`
 }
 
 type MinioConfig struct {
@@ -104,13 +106,14 @@ func setDefaults(v *viper.Viper) {
 	// 默认值只填写会阻塞启动的
 	v.SetDefault("server.port", "8080")
 	v.SetDefault("jwt.secret", "mini-tiktok-dev-secret-change-me")
+	v.SetDefault("jwt.ttl", 10*time.Minute)
 
 	v.SetDefault("mysql.host", "localhost")
 	v.SetDefault("mysql.port", 3306)
 	v.SetDefault("mysql.database", "tiktok_mvp")
 
 	v.SetDefault("redis.addr", "localhost:6379")
-	v.SetDefault("redis.paaword", "")
+	v.SetDefault("redis.password", "")
 	v.SetDefault("redis.db", 0)
 
 	v.SetDefault("minio.endpoint", "localhost:9000")

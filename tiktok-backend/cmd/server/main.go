@@ -57,10 +57,11 @@ func main() {
 	followRepo := repository.NewRelationRepository(db)
 	commentRepo := repository.NewCommentRepository(db)
 
+	authSession := cache.NewAuthSession(rdb)
 	userCache := cache.NewUserCache(rdb, userRepo.GetByIDs)
 	videoCache := cache.NewVideoCache(rdb, videoRepo.GetVideosByIDs)
 
-	userSvc := service.NewUserService(userRepo, followRepo, userCache, config.Conf.JWT.Secret, 7*24*time.Hour)
+	userSvc := service.NewUserService(userRepo, followRepo, userCache, authSession, config.Conf.JWT.Secret, config.Conf.JWT.TTL)
 	videoSvc := service.NewVideoService(store, videoRepo, favRepo, followRepo, userCache)
 	favSvc := service.NewFavoriteService(favRepo, followRepo, userCache, videoCache)
 	followSvc := service.NewRelationService(followRepo, userRepo, userCache)
@@ -83,8 +84,8 @@ func main() {
 
 	web.InitRouter(
 		r,
-		middleware.AuthOptional(config.Conf.JWT.Secret),
-		middleware.AuthRequired(config.Conf.JWT.Secret),
+		middleware.AuthOptional(config.Conf.JWT.Secret, authSession),
+		middleware.AuthRequired(config.Conf.JWT.Secret, authSession),
 		userHandler, videoHandler, favHandler,
 		followHdl, commentHdl,
 	)

@@ -21,11 +21,17 @@ var (
 	// ErrAuthFailed 用户名不存在或密码错误共用，避免被用来枚举用户名
 	ErrAuthFailed   = errors.New("invalid username or password")
 	ErrUserNotFound = errors.New("user not found")
+	// ErrWrongOldPassword 改密时旧密码不正确
+	ErrWrongOldPassword = errors.New("wrong old password")
+	// ErrSamePassword 新旧密码相同
+	ErrSamePassword = errors.New("new password same as old")
 )
 
 type UserService interface {
 	RegisterUser(ctx context.Context, req *dto.RegisterReq) (*dto.AuthResp, error)
 	LoginUser(ctx context.Context, req *dto.LoginReq) (*dto.AuthResp, error)
+	LogoutUser(ctx context.Context, userID uint64, jti string) error
+	ChangePassword(ctx context.Context, userID uint64, req *dto.ChangePasswordReq) error
 	// GetUserInfo targetUserID=要查看的用户；viewerUserID=当前登录用户（0=游客）
 	GetUserInfo(ctx context.Context, targetUserID, viewerUserID uint64) (*dto.UserInfoResp, error)
 }
@@ -35,15 +41,16 @@ type userService struct {
 	repo       repository.UserRepository
 	followRepo repository.RelationRepository
 	userCache  *cache.UserCache
-
-	jwtSecret string
-	tokenTTL  time.Duration
+	sessions   *cache.AuthSession
+	jwtSecret  string
+	tokenTTL   time.Duration
 }
 
 func NewUserService(
 	repo repository.UserRepository,
 	followRepo repository.RelationRepository,
 	userCache *cache.UserCache,
+	sessions *cache.AuthSession,
 
 	jwtSecret string,
 	tokenTTL time.Duration,
@@ -52,6 +59,7 @@ func NewUserService(
 		repo:       repo,
 		followRepo: followRepo,
 		userCache:  userCache,
+		sessions:   sessions,
 		jwtSecret:  jwtSecret,
 		tokenTTL:   tokenTTL,
 	}
@@ -94,20 +102,12 @@ func (s *userService) RegisterUser(ctx context.Context, req *dto.RegisterReq) (*
 		return nil, fmt.Errorf("create user error: %w", err)
 	}
 
+	// 6. 注册成功后直接签发 Token，免去再次登录
 	if s.userCache != nil {
 		_ = s.userCache.Delete(ctx, user.ID)
 	}
 
-	// 6. 注册成功后直接签发 Token，免去再次登录
-	token, err := jwt.GenerateToken(s.jwtSecret, s.tokenTTL, user.ID)
-	if err != nil {
-		return nil, fmt.Errorf("generate token error: %w", err)
-	}
-
-	return &dto.AuthResp{
-		UserID: user.ID,
-		Token:  token,
-	}, nil
+	return s.issueAuth(ctx, user.ID)
 }
 
 // LoginUser 校验凭据并签发登录 Token。
@@ -132,15 +132,61 @@ func (s *userService) LoginUser(ctx context.Context, req *dto.LoginReq) (*dto.Au
 	}
 
 	// 4. 签发 Token
-	token, err := jwt.GenerateToken(s.jwtSecret, s.tokenTTL, user.ID)
-	if err != nil {
-		return nil, fmt.Errorf("generate token error: %w", err)
+	return s.issueAuth(ctx, user.ID)
+}
+
+// LogoutUser 吊销当前 jti 对应的 Redis 会话。
+func (s *userService) LogoutUser(ctx context.Context, userID uint64, jti string) error {
+	if userID == 0 || jti == "" {
+		return fmt.Errorf("invalid logout args")
+	}
+	if err := s.sessions.Revoke(ctx, userID, jti); err != nil {
+		return fmt.Errorf("revoke session: %w", err)
+	}
+	return nil
+}
+
+// ChangePassword 校验旧密码、更新哈希，并吊销该用户全部 Redis 会话（踢全端）。
+func (s *userService) ChangePassword(ctx context.Context, userID uint64, req *dto.ChangePasswordReq) error {
+	if userID == 0 || req == nil {
+		return fmt.Errorf("invalid change password args")
+	}
+	if req.OldPassword == "" || req.NewPassword == "" {
+		return ErrUserAndPwdRequired
+	}
+	if req.OldPassword == req.NewPassword {
+		return ErrSamePassword
 	}
 
-	return &dto.AuthResp{
-		UserID: user.ID,
-		Token:  token,
-	}, nil
+	user, err := s.repo.GetByID(ctx, userID)
+	if err != nil {
+		if errors.Is(err, repository.ErrUserNotFound) {
+			return ErrUserNotFound
+		}
+		return fmt.Errorf("get user by id error: %w", err)
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(user.PasswordHash), []byte(req.OldPassword)); err != nil {
+		return ErrWrongOldPassword
+	}
+
+	hashedPwd, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("hash password error: %w", err)
+	}
+
+	if err := s.repo.UpdatePasswordHash(ctx, userID, string(hashedPwd)); err != nil {
+		if errors.Is(err, repository.ErrUserNotFound) {
+			return ErrUserNotFound
+		}
+		return fmt.Errorf("update password error: %w", err)
+	}
+
+	// 密码已改：旧票全部作废，各端需重新登录
+	if err := s.sessions.RevokeAll(ctx, userID); err != nil {
+		return fmt.Errorf("revoke all sessions: %w", err)
+	}
+	return nil
 }
 
 // GetUserInfo 查询目标用户资料，并附带观众对其的关注状态。
@@ -174,5 +220,23 @@ func (s *userService) GetUserInfo(ctx context.Context, targetUserID, viewerUserI
 		FollowerCount:  user.FollowerCount,
 		TotalFavorited: user.TotalFavorited,
 		IsFollow:       followMap[targetUserID],
+	}, nil
+}
+
+// issueAuth 签发 JWT 并写入 Redis 会话白名单。
+func (s *userService) issueAuth(ctx context.Context, userID uint64) (*dto.AuthResp, error) {
+	tok, err := jwt.GenerateToken(s.jwtSecret, s.tokenTTL, userID)
+	if err != nil {
+		return nil, fmt.Errorf("generate token error: %w", err)
+	}
+
+	if err := s.sessions.Create(ctx, tok.UserID, tok.JTI, tok.TTL); err != nil {
+		// 会话写失败则登录不可用（否则发出的票无法被中间件认）
+		return nil, fmt.Errorf("create auth session: %w", err)
+	}
+
+	return &dto.AuthResp{
+		UserID: userID,
+		Token:  tok.Signed,
 	}, nil
 }
