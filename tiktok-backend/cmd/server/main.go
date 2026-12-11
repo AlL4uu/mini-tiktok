@@ -60,12 +60,16 @@ func main() {
 	authSession := cache.NewAuthSession(rdb)
 	userCache := cache.NewUserCache(rdb, userRepo.GetByIDs)
 	videoCache := cache.NewVideoCache(rdb, videoRepo.GetVideosByIDs)
+	interact := cache.NewInteractionCache(rdb, cache.NewInteractionWarmLoader(
+		favRepo.ListLikedUserIDsByVideoID,
+		videoRepo.GetVideoByID,
+	))
 
 	userSvc := service.NewUserService(userRepo, followRepo, userCache, authSession, config.Conf.JWT.Secret, config.Conf.JWT.TTL)
-	videoSvc := service.NewVideoService(store, videoRepo, favRepo, followRepo, userCache)
-	favSvc := service.NewFavoriteService(favRepo, followRepo, userCache, videoCache)
+	videoSvc := service.NewVideoService(store, videoRepo, favRepo, followRepo, userCache, videoCache, interact)
+	favSvc := service.NewFavoriteService(favRepo, followRepo, userCache, videoCache, interact)
 	followSvc := service.NewRelationService(followRepo, userRepo, userCache)
-	commentSvc := service.NewCommentService(commentRepo, userCache, videoCache)
+	commentSvc := service.NewCommentService(commentRepo, userCache, videoCache, interact)
 
 	userHandler := web.NewUserHandler(userSvc)
 	videoHandler := web.NewVideoHandler(videoSvc)

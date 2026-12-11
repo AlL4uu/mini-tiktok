@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
 	"mini-tiktok/internal/model"
@@ -33,17 +34,20 @@ type commentService struct {
 	commentRepo repository.CommentRepository
 	userCache   *cache.UserCache
 	videoCache  *cache.VideoCache
+	interact    *cache.InteractionCache
 }
 
 func NewCommentService(
 	commentRepo repository.CommentRepository,
 	userCache *cache.UserCache,
 	videoCache *cache.VideoCache,
+	interact *cache.InteractionCache,
 ) CommentService {
 	return &commentService{
 		commentRepo: commentRepo,
 		userCache:   userCache,
 		videoCache:  videoCache,
+		interact:    interact,
 	}
 }
 
@@ -134,7 +138,12 @@ func (s *commentService) create(ctx context.Context, userID uint64, req *dto.Com
 		return nil, fmt.Errorf("create comment: %w", err)
 	}
 
-	// 3. 查询评论者资料并组装返回项
+	// 3. 库成功后再拨 Redis 计数；失败不影响评论结果
+	if err := s.interact.IncrCommentCount(ctx, req.VideoID, 1); err != nil {
+		log.Printf("incr comment_count video=%d: %v", req.VideoID, err)
+	}
+
+	// 4. 查询评论者资料并组装返回项
 	profiles, err := s.userCache.BatchGet(ctx, []uint64{userID})
 	if err != nil {
 		return nil, fmt.Errorf("get commenter: %w", err)
@@ -160,6 +169,11 @@ func (s *commentService) delete(ctx context.Context, userID uint64, req *dto.Com
 			return ErrCommentNotFound
 		}
 		return fmt.Errorf("delete comment: %w", err)
+	}
+
+	// 3. 库成功后再拨 Redis 计数；失败不影响删除结果
+	if err := s.interact.IncrCommentCount(ctx, req.VideoID, -1); err != nil {
+		log.Printf("decr comment_count video=%d: %v", req.VideoID, err)
 	}
 	return nil
 }

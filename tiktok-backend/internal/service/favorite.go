@@ -24,6 +24,7 @@ type favoriteService struct {
 	followRepo repository.RelationRepository
 	userCache  *cache.UserCache
 	videoCache *cache.VideoCache
+	interact   *cache.InteractionCache
 }
 
 func NewFavoriteService(
@@ -31,12 +32,14 @@ func NewFavoriteService(
 	followRepo repository.RelationRepository,
 	userCache *cache.UserCache,
 	videoCache *cache.VideoCache,
+	interact *cache.InteractionCache,
 ) FavoriteService {
 	return &favoriteService{
 		favRepo:    favRepo,
 		followRepo: followRepo,
 		userCache:  userCache,
 		videoCache: videoCache,
+		interact:   interact,
 	}
 }
 
@@ -45,6 +48,9 @@ func (s *favoriteService) FavoriteAction(ctx context.Context, userID uint64, req
 	// 1. 校验请求参数
 	if userID == 0 || req == nil || req.VideoID == 0 {
 		return fmt.Errorf("invalid favorite request")
+	}
+	if req.ActionType != dto.FavoriteActionLike && req.ActionType != dto.FavoriteActionUnlike {
+		return fmt.Errorf("invalid action_type: %d", req.ActionType)
 	}
 
 	// 2. 旁路缓存确认视频存在并取作者 ID（计数联动需要）
@@ -57,7 +63,16 @@ func (s *favoriteService) FavoriteAction(ctx context.Context, userID uint64, req
 		return ErrVideoNotFound
 	}
 
-	// 3. 按 action_type 分发点赞 / 取消点赞
+	// 3. 先写 Redis（Lua 幂等）；无变更则跳过落库
+	changed, err := s.interact.LikeOrUnlike(ctx, userID, req.VideoID, req.ActionType)
+	if err != nil {
+		return fmt.Errorf("redis like: %w", err)
+	}
+	if !changed {
+		return nil
+	}
+
+	// 4. Redis 变更成功后再写 MySQL
 	switch req.ActionType {
 	case dto.FavoriteActionLike:
 		if err := s.favRepo.Like(ctx, userID, req.VideoID, video.AuthorID); err != nil {
@@ -67,8 +82,6 @@ func (s *favoriteService) FavoriteAction(ctx context.Context, userID uint64, req
 		if err := s.favRepo.Unlike(ctx, userID, req.VideoID, video.AuthorID); err != nil {
 			return fmt.Errorf("unlike: %w", err)
 		}
-	default:
-		return fmt.Errorf("invalid action_type: %d", req.ActionType)
 	}
 	return nil
 }
@@ -108,24 +121,30 @@ func (s *favoriteService) FavoriteList(ctx context.Context, targetUserID, viewer
 		return nil, fmt.Errorf("list authors: %w", err)
 	}
 
-	// 5. 批量查询观众对这些视频的点赞状态、对作者的关注状态
-	likedMap, err := s.favRepo.GetLikedVideoIDs(ctx, viewerID, videoIDs)
+	// 5. Redis：观众点赞状态 + 实时计数
+	likedMap, err := s.interact.BatchIsLiked(ctx, viewerID, videoIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list viewer likes: %w", err)
 	}
+	statsByID, err := s.interact.BatchGetStats(ctx, videoIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list video stats: %w", err)
+	}
+
+	// 6. 查询观众是否已关注这些作者
 	followMap, err := s.followRepo.GetFollowedUserIDs(ctx, viewerID, authorIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list viewer follows: %w", err)
 	}
 
-	// 6. 组装 VideoItem 列表
+	// 7. 组装 VideoItem 列表
 	out := make([]dto.VideoItem, 0, len(videos))
 	for _, v := range videos {
 		var userProfile *cache.UserProfileCache
 		if p, ok := authorById[v.AuthorID]; ok {
 			userProfile = &p
 		}
-		out = append(out, toVideoItem(v, userProfile, likedMap[v.ID], followMap[v.AuthorID]))
+		out = append(out, toVideoItem(v, userProfile, likedMap[v.ID], followMap[v.AuthorID], statsByID[v.ID]))
 	}
 	return out, nil
 }

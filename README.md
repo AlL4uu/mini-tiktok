@@ -17,10 +17,13 @@
 
 - **用户**：注册 / 登录、JWT 鉴权（强 / 弱）、用户信息
 - **视频**：Feed 游标拉取、投稿上传（MinIO）、发布列表
-- **互动**：点赞 / 取消点赞、点赞列表
+- **互动**：点赞 / 取消点赞、点赞列表（Redis 写穿后再落库）
 - **社交**：关注 / 取关、关注列表、粉丝列表
-- **评论**：发表 / 删除、评论列表
-- **缓存**：用户与视频静态信息 Redis 缓存（故障可降级 DB）
+- **评论**：发表 / 删除、评论列表（库成功后同步 Redis 评论计数）
+- **缓存**：
+  - 用户 / 视频静态信息旁路缓存（故障可降级 DB）
+  - 互动：点赞 Set + 视频 stats Hash（Lua 原子写穿；列表读 Redis 实时计数）
+  - 投稿后失效视频静态缓存；JWT 会话白名单（登出 / 改密踢全端）
 - **前端**：完整页面 + Mock 模式（默认可脱离后端联调）
 
 ## 仓库结构
@@ -138,4 +141,6 @@ npm run dev
 ## 开发说明
 
 - 后端分层：`web → service → repository / cache`，鉴权在 middleware，Handler 不持有 JWT secret
+- 点赞路径：先 `InteractionCache.LikeOrUnlike`（Lua），有变更再写 MySQL；评论计数在 DB 成功后 `IncrCommentCount`
+- Redis Key 约定：`user:info` / `video:info` / `video:liked:set` / `video:stats` / `auth:sess`
 - 前端详情也可参考 [`tiktok-frontend/README.md`](tiktok-frontend/README.md)
