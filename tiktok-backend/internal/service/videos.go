@@ -30,6 +30,8 @@ type videoService struct {
 	favRepo    repository.FavoriteRepository
 	followRepo repository.RelationRepository
 	userCache  *cache.UserCache
+	videoCache *cache.VideoCache
+	interact   *cache.InteractionCache
 	hasFFmpeg  bool // 启动时 LookPath 一次；未安装则跳过抽帧，避免每次白跑 exec
 }
 
@@ -39,6 +41,8 @@ func NewVideoService(
 	favRepo repository.FavoriteRepository,
 	followRepo repository.RelationRepository,
 	userCache *cache.UserCache,
+	videoCache *cache.VideoCache,
+	interact *cache.InteractionCache,
 ) VideoService {
 	_, err := exec.LookPath("ffmpeg")
 	return &videoService{
@@ -47,6 +51,8 @@ func NewVideoService(
 		favRepo:    favRepo,
 		followRepo: followRepo,
 		userCache:  userCache,
+		videoCache: videoCache,
+		interact:   interact,
 		hasFFmpeg:  err == nil,
 	}
 }
@@ -139,6 +145,11 @@ func (s *videoService) PublishVideo(ctx context.Context, req dto.PublishReq) (*d
 		return nil, fmt.Errorf("create video record: %w", err)
 	}
 
+	// 6. 写库成功后失效视频静态缓存（新稿通常无旧缓存，防御旁路残留）
+	if s.videoCache != nil {
+		_ = s.videoCache.Del(ctx, video.ID)
+	}
+
 	return &dto.PublishResp{
 		VideoID:  video.ID,
 		PlayURL:  playURL,
@@ -160,20 +171,24 @@ func (s *videoService) PublishList(ctx context.Context, authorID, viewerID uint6
 		return nil, fmt.Errorf("get user by id: %w", err)
 	}
 
-	// 3. 查询观众是否已点赞这些视频
+	// 3. 查询观众是否已关注该作者
 	videoIDs := make([]uint64, 0, len(videos))
 	for _, v := range videos {
 		videoIDs = append(videoIDs, v.ID)
 	}
-	favMap, err := s.favRepo.GetLikedVideoIDs(ctx, viewerID, videoIDs)
-	if err != nil {
-		return nil, fmt.Errorf("get favorite state: %w", err)
-	}
-
-	// 4. 查询观众是否已关注该作者
 	followMap, err := s.followRepo.GetFollowedUserIDs(ctx, viewerID, []uint64{authorID})
 	if err != nil {
 		return nil, fmt.Errorf("get follow state: %w", err)
+	}
+
+	// 4. Redis：观众是否已赞 + 实时点赞/评论计数
+	likedMap, err := s.interact.BatchIsLiked(ctx, viewerID, videoIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list liked videos: %w", err)
+	}
+	statsByID, err := s.interact.BatchGetStats(ctx, videoIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list video stats: %w", err)
 	}
 
 	// 5. 组装 VideoItem 列表
@@ -183,7 +198,7 @@ func (s *videoService) PublishList(ctx context.Context, authorID, viewerID uint6
 		if p, ok := authorById[v.AuthorID]; ok {
 			userProfile = &p
 		}
-		out = append(out, toVideoItem(v, userProfile, favMap[v.ID], followMap[v.AuthorID]))
+		out = append(out, toVideoItem(v, userProfile, likedMap[v.ID], followMap[v.AuthorID], statsByID[v.ID]))
 	}
 	return out, nil
 }
@@ -228,9 +243,13 @@ func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint
 		return nil, fmt.Errorf("list feed authors: %w", err)
 	}
 
-	likedMap, err := s.favRepo.GetLikedVideoIDs(ctx, viewerID, videoIDs)
+	likedMap, err := s.interact.BatchIsLiked(ctx, viewerID, videoIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list viewer likes: %w", err)
+	}
+	statsByID, err := s.interact.BatchGetStats(ctx, videoIDs)
+	if err != nil {
+		return nil, fmt.Errorf("list video stats: %w", err)
 	}
 	followMap, err := s.followRepo.GetFollowedUserIDs(ctx, viewerID, authorIDs)
 	if err != nil {
@@ -244,7 +263,7 @@ func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint
 		if p, ok := authorByID[v.AuthorID]; ok {
 			userProfile = &p
 		}
-		out = append(out, toVideoItem(v, userProfile, likedMap[v.ID], followMap[v.AuthorID]))
+		out = append(out, toVideoItem(v, userProfile, likedMap[v.ID], followMap[v.AuthorID], statsByID[v.ID]))
 	}
 
 	return &dto.FeedResp{
@@ -257,15 +276,15 @@ func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint
 // ======================================== 辅助函数 ========================================
 
 // toVideoItem 将视频与作者资料组装为前端所需的 VideoItem。
-func toVideoItem(v *model.Video, author *cache.UserProfileCache, liked, isFollow bool) dto.VideoItem {
+func toVideoItem(v *model.Video, author *cache.UserProfileCache, liked, isFollow bool, stats cache.VideoStats) dto.VideoItem {
 	item := dto.VideoItem{
 		ID:            v.ID,
 		Author:        dto.VideoAuthor{ID: v.AuthorID},
 		PlayURL:       v.PlayURL,
 		CoverURL:      v.CoverURL,
 		Title:         v.Title,
-		FavoriteCount: v.FavoriteCount,
-		CommentCount:  v.CommentCount,
+		FavoriteCount: stats.FavoriteCount,
+		CommentCount:  stats.CommentCount,
 		IsFavorite:    liked,
 		CreatedAt:     v.CreatedAt.UnixMilli(),
 	}
