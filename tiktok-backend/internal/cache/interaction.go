@@ -340,6 +340,28 @@ func (c *InteractionCache) warmLikes(ctx context.Context, videoID uint64) error 
 	return nil
 }
 
+// ======================================== Kafka 消费者辅助 ========================================
+
+// TryClaimEvent 用 SetNX 抢占 EventID；true 表示首次消费，可继续落库。
+func (c *InteractionCache) TryClaimEvent(ctx context.Context, eventID string) (bool, error) {
+	if c == nil || eventID == "" {
+		return false, fmt.Errorf("invalid dedup claim")
+	}
+	ok, err := c.rdb.SetNX(ctx, kafkaDedupKey(eventID), "1", 24*time.Hour).Result()
+	if err != nil {
+		return false, fmt.Errorf("dedup setnx: %w", err)
+	}
+	return ok, nil
+}
+
+// ReleaseEvent 落库失败时删掉 dedup key，让 Kafka 重投还能再处理。
+func (c *InteractionCache) ReleaseEvent(ctx context.Context, eventID string) {
+	if c == nil || eventID == "" {
+		return
+	}
+	_ = c.rdb.Del(ctx, kafkaDedupKey(eventID)).Err()
+}
+
 // ======================================== 小工具 ========================================
 
 // parseInt64 把 Redis Hash 字段解析为 int64；空串或非法值当 0。

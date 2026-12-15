@@ -17,6 +17,7 @@ type Config struct {
 	JWT    JWTConfig    `mapstructure:"jwt"    validate:"required"`
 	Mysql  MysqlConfig  `mapstructure:"mysql"  validate:"required"`
 	Redis  RedisConfig  `mapstructure:"redis"  validate:"required"`
+	Kafka  KafkaConfig  `mapstructure:"kafka"  validate:"required"`
 	Minio  MinioConfig  `mapstructure:"minio"  validate:"required"`
 }
 
@@ -41,6 +42,12 @@ type RedisConfig struct {
 	Addr     string `mapstructure:"addr" validate:"required"`
 	Password string `mapstructure:"password"`
 	DB       int    `mapstructure:"db" validate:"gte=0"`
+}
+
+type KafkaConfig struct {
+	Brokers          []string `mapstructure:"brokers"           validate:"required,min=1,dive,required"`
+	GroupID          string   `mapstructure:"group_id"          validate:"required"`
+	InteractionTopic string   `mapstructure:"interaction_topic" validate:"required"`
 }
 
 type MinioConfig struct {
@@ -115,6 +122,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("redis.addr", "localhost:6379")
 	v.SetDefault("redis.password", "")
 	v.SetDefault("redis.db", 0)
+
+	v.SetDefault("kafka.brokers", []string{"localhost:9094"})
+	v.SetDefault("kafka.group_id", "tiktok-interaction")
+	v.SetDefault("kafka.interaction_topic", "tiktok.interaction")
 
 	v.SetDefault("minio.endpoint", "localhost:9000")
 	v.SetDefault("minio.public_endpoint", "")

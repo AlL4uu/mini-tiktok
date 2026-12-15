@@ -17,6 +17,12 @@ redis:
   password: ""
   db: 0
 
+kafka:
+  brokers:
+    - localhost:9094
+  group_id: tiktok-interaction
+  interaction_topic: tiktok.interaction
+
 minio:
   endpoint: localhost:9000
   access_key: "" 

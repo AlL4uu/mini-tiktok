@@ -9,7 +9,8 @@
 | 前端 | React 19 · TypeScript · Vite · React Router · Swiper |
 | 后端 | Go · Gin · GORM · JWT |
 | 存储 | MySQL 8 · Redis 7 · MinIO |
-| 基建 | Docker Compose（MySQL / Redis） |
+| 消息 | Kafka（互动异步落库） |
+| 基建 | Docker Compose（MySQL / Redis / Kafka） |
 
 ## 当前进度
 
@@ -17,12 +18,14 @@
 
 - **用户**：注册 / 登录、JWT 鉴权（强 / 弱）、用户信息
 - **视频**：Feed 游标拉取、投稿上传（MinIO）、发布列表
-- **互动**：点赞 / 取消点赞、点赞列表（Redis 写穿后再落库）
+- **互动**：点赞 / 取消点赞、点赞列表
+  - 写路径：`Redis Lua`（实时态）→ `Kafka` → Worker 异步落 MySQL
+  - 读路径：列表 / Feed 的已赞与计数走 Redis
 - **社交**：关注 / 取关、关注列表、粉丝列表
 - **评论**：发表 / 删除、评论列表（库成功后同步 Redis 评论计数）
 - **缓存**：
   - 用户 / 视频静态信息旁路缓存（故障可降级 DB）
-  - 互动：点赞 Set + 视频 stats Hash（Lua 原子写穿；列表读 Redis 实时计数）
+  - 互动：点赞 Set + 视频 stats Hash（Lua 原子写）；Kafka 消费幂等 `kafka:dedup`
   - 投稿后失效视频静态缓存；JWT 会话白名单（登出 / 改密踢全端）
 - **前端**：完整页面 + Mock 模式（默认可脱离后端联调）
 
@@ -31,18 +34,19 @@
 ```
 mini-tiktok/
 ├── tiktok-backend/          # Go API 服务
-│   ├── cmd/server/          # 入口
+│   ├── cmd/server/          # 入口（HTTP + 互动 Consumer）
 │   ├── config/              # 配置加载（示例见 config.example.yaml）
 │   ├── deploy/mysql/        # 建表脚本
-│   ├── docker-compose.yaml  # MySQL + Redis
+│   ├── docker-compose.yaml  # MySQL + Redis + Kafka
 │   └── internal/
 │       ├── web/             # HTTP Handler + 路由
 │       ├── service/         # 业务逻辑
+│       ├── worker/          # Kafka 互动消费者
 │       ├── repository/      # 数据访问
 │       ├── cache/           # Redis 缓存
 │       ├── middleware/      # 鉴权中间件
 │       ├── model/ · dto/
-│       └── pkg/             # MySQL / Redis / JWT / MinIO / 响应封装
+│       └── pkg/             # MySQL / Redis / Kafka / JWT / MinIO / 响应封装
 └── tiktok-frontend/         # React 前端
     └── src/
         ├── api/             # 接口客户端 + Mock
@@ -64,6 +68,7 @@ docker compose up -d
 
 - MySQL `localhost:3306`（库名 `tiktok_mvp`，root 密码见 `docker-compose.yaml`）
 - Redis `localhost:6379`
+- Kafka `localhost:9094`（KRaft 单节点）
 
 另需自行准备 **MinIO**（默认约定 `localhost:9000`），用于视频与封面存储。
 
@@ -72,11 +77,11 @@ docker compose up -d
 ```bash
 cd tiktok-backend
 cp config/config.example.yaml config/config.yaml
-# 填入 jwt.secret（≥32 字符）、MySQL / Redis / MinIO 凭证
+# 填入 jwt.secret（≥32 字符）、MySQL / Redis / MinIO 凭证；Kafka 默认可沿用 example
 go run ./cmd/server
 ```
 
-默认监听 `:8080`，健康检查：`GET /health`。
+默认监听 `:8080`，健康检查：`GET /health`。进程内同时跑互动 Kafka Consumer。
 
 ### 3. 前端
 
@@ -133,14 +138,16 @@ npm run dev
 后端本地配置文件为 `tiktok-backend/config/config.yaml`（已 gitignore），请从 `config.example.yaml` 复制后填写：
 
 - `server.port`
-- `jwt.secret`
+- `jwt.secret` / `jwt.ttl`
 - `mysql.*` / `redis.*` / `minio.*`
+- `kafka.brokers` / `kafka.group_id` / `kafka.interaction_topic`
 
 前端环境变量见 `tiktok-frontend` 目录下的 `.env`（可选）；关键项为 `VITE_USE_MOCK`。
 
 ## 开发说明
 
 - 后端分层：`web → service → repository / cache`，鉴权在 middleware，Handler 不持有 JWT secret
-- 点赞路径：先 `InteractionCache.LikeOrUnlike`（Lua），有变更再写 MySQL；评论计数在 DB 成功后 `IncrCommentCount`
-- Redis Key 约定：`user:info` / `video:info` / `video:liked:set` / `video:stats` / `auth:sess`
+- 点赞路径：`InteractionCache.LikeOrUnlike`（Lua）有变更后投 Kafka；Worker `SetNX` 幂等后写 MySQL
+- 评论仍同步写库，成功后 `IncrCommentCount`；暂不走 Kafka
+- Redis Key 约定：`user:info` / `video:info` / `video:liked:set` / `video:stats` / `auth:sess` / `kafka:dedup`
 - 前端详情也可参考 [`tiktok-frontend/README.md`](tiktok-frontend/README.md)

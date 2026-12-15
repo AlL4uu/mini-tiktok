@@ -16,8 +16,10 @@ const (
 
 	userInfoKeyFmt      = "user:info:%d"        // 用户静态资料
 	videoInfoKeyFmt     = "video:info:%d"       // 视频静态元数据
-	videoLikedSetKeyFmt = "video:liked:set:%d"  // 视频点赞用户 Set
-	videoStatsKeyFmt    = "video:stats:%d"      // 视频互动计数 Hash
+	videoLikedSetKeyFmt = "video:liked:set:%d" // 视频点赞用户 Set
+	videoStatsKeyFmt    = "video:stats:%d"     // 视频互动计数 Hash
+	
+	kafkaDedupKeyFmt    = "kafka:dedup:%s"     // Kafka 消费幂等
 
 	defaultHitTTL  = 30 * time.Minute // 命中缓存时间
 	defaultNullTTL = 2 * time.Minute  // 空值缓存时间（防穿透）
@@ -54,6 +56,11 @@ func videoLikedSetKey(videoID uint64) string {
 // videoStatsKey 视频互动计数 Hash：video:stats:{id}
 func videoStatsKey(videoID uint64) string {
 	return fmt.Sprintf(videoStatsKeyFmt, videoID)
+}
+
+// kafkaDedupKey 互动事件消费去重键：kafka:dedup:{eventID}
+func kafkaDedupKey(eventID string) string {
+	return fmt.Sprintf(kafkaDedupKeyFmt, eventID)
 }
 
 // ttlWithJitter 添加随机抖动，避免缓存雪崩。
