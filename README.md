@@ -10,7 +10,7 @@
 | 后端 | Go · Gin · GORM · JWT |
 | 存储 | MySQL 8 · Redis 7 · MinIO |
 | 消息 | Kafka（互动异步落库） |
-| 基建 | Docker Compose（MySQL / Redis / Kafka） |
+| 基建 | Docker Compose（MySQL / Redis / MinIO / Kafka） |
 
 ## 当前进度
 
@@ -37,7 +37,7 @@ mini-tiktok/
 │   ├── cmd/server/          # 入口（HTTP + 互动 Consumer）
 │   ├── config/              # 配置加载（示例见 config.example.yaml）
 │   ├── deploy/mysql/        # 建表脚本
-│   ├── docker-compose.yaml  # MySQL + Redis + Kafka
+│   ├── docker-compose.yaml  # MySQL + Redis + MinIO + Kafka
 │   └── internal/
 │       ├── web/             # HTTP Handler + 路由
 │       ├── service/         # 业务逻辑
@@ -45,7 +45,8 @@ mini-tiktok/
 │       ├── repository/      # 数据访问
 │       ├── cache/           # Redis 缓存
 │       ├── middleware/      # 鉴权中间件
-│       ├── model/ · dto/
+│       ├── model/
+│       ├── dto/
 │       └── pkg/             # MySQL / Redis / Kafka / JWT / MinIO / 响应封装
 └── tiktok-frontend/         # React 前端
     └── src/
@@ -68,9 +69,8 @@ docker compose up -d
 
 - MySQL `localhost:3306`（库名 `tiktok_mvp`，root 密码见 `docker-compose.yaml`）
 - Redis `localhost:6379`
+- MinIO API `localhost:9000` / Console `localhost:9001`（admin / abcd1234，桶 `tiktok-mvp` 由 minio-init 创建）
 - Kafka `localhost:9094`（KRaft 单节点）
-
-另需自行准备 **MinIO**（默认约定 `localhost:9000`），用于视频与封面存储。
 
 ### 2. 后端
 
