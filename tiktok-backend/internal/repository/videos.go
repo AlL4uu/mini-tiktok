@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"mini-tiktok/internal/model"
-	"time"
 
 	"gorm.io/gorm"
 )
@@ -16,7 +15,6 @@ var ErrVideoNotFound = errors.New("video not found")
 // VideoRepository 视频表访问
 type VideoRepository interface {
 	CreateVideo(ctx context.Context, video *model.Video) error
-	GetVideosByLastTime(ctx context.Context, lastVideoTime time.Time) ([]*model.Video, error)
 	GetVideoByID(ctx context.Context, id uint64) (*model.Video, error)
 	GetVideosByIDs(ctx context.Context, ids []uint64) ([]*model.Video, error)
 	GetVideosByAuthorID(ctx context.Context, authorID uint64) ([]*model.Video, error)
@@ -61,21 +59,6 @@ func (r *videoRepository) GetVideosByIDs(ctx context.Context, ids []uint64) ([]*
 	var videos []*model.Video
 	err := r.db.WithContext(ctx).Where("id IN ?", ids).Find(&videos).Error
 	return videos, err
-}
-
-// GetVideosByLastTime 按发布时间拉取一页 feed（早于 lastVideoTime）。
-func (r *videoRepository) GetVideosByLastTime(ctx context.Context, lastVideoTime time.Time) ([]*model.Video, error) {
-	var videos []*model.Video
-	// 1. 取早于游标时间、按发布时间倒序的一页
-	err := r.db.WithContext(ctx).
-		Where("created_at < ?", lastVideoTime).
-		Order("created_at DESC").
-		Limit(FeedPageSize).
-		Find(&videos).Error
-	if err != nil {
-		return nil, err
-	}
-	return videos, nil
 }
 
 // GetVideosByAuthorID 查询某作者的全部视频，按发布时间倒序。

@@ -14,14 +14,20 @@ import (
 	"github.com/segmentio/kafka-go"
 )
 
-// InteractionConsumer 异步消费互动事件：幂等去重 → MySQL 落库。
+const (
+	hotRankLikeDelta    = 2.0
+	hotRankUnlikeDelta  = -2.0
+	hotRankCommentDelta = 5.0
+)
+
+// InteractionConsumer 异步消费互动事件：幂等去重 → MySQL 落库 → 刷新热度榜。
 type InteractionConsumer struct {
 	consumer *kafkapkg.Consumer
 	favRepo  repository.FavoriteRepository
 	interact *cache.InteractionCache
 }
 
-// NewInteractionConsumer 组装互动消费者（Reader + 落库 Repo + 去重缓存）。
+// NewInteractionConsumer 组装互动消费者（Reader + 落库 Repo + 热度/去重缓存）。
 func NewInteractionConsumer(
 	consumer *kafkapkg.Consumer,
 	favRepo repository.FavoriteRepository,
@@ -95,9 +101,18 @@ func (w *InteractionConsumer) handle(ctx context.Context, msg kafka.Message) err
 func (w *InteractionConsumer) apply(ctx context.Context, event dto.InteractionEvent) error {
 	switch event.EventType {
 	case dto.EventTypeLike:
-		return w.favRepo.Like(ctx, event.UserID, event.VideoID, event.AuthorID)
+		if err := w.favRepo.Like(ctx, event.UserID, event.VideoID, event.AuthorID); err != nil {
+			return err
+		}
+		return w.interact.IncrHotRank(ctx, event.VideoID, hotRankLikeDelta)
 	case dto.EventTypeUnlike:
-		return w.favRepo.Unlike(ctx, event.UserID, event.VideoID, event.AuthorID)
+		if err := w.favRepo.Unlike(ctx, event.UserID, event.VideoID, event.AuthorID); err != nil {
+			return err
+		}
+		return w.interact.IncrHotRank(ctx, event.VideoID, hotRankUnlikeDelta)
+	case dto.EventTypeComment:
+		// 评论事件暂只刷热度（+5）；评论本体仍由同步路径写库
+		return w.interact.IncrHotRank(ctx, event.VideoID, hotRankCommentDelta)
 	default:
 		log.Printf("interaction unknown type=%s event_id=%s", event.EventType, event.EventID)
 		return nil

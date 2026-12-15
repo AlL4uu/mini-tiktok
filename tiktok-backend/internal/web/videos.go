@@ -124,11 +124,11 @@ func (h *VideoHandler) PublishList(ctx *gin.Context) {
 	})
 }
 
-// Feed 按时间游标拉取视频推荐流。
+// Feed 按热度榜拉取视频推荐流；latest_time 表示 ZSET offset（首页省略或 0）。
 func (h *VideoHandler) Feed(ctx *gin.Context) {
 	viewerID, _ := middleware.CurrentUserID(ctx)
 
-	// 1. 解析可选 latest_time 游标
+	// 1. 解析可选 offset 游标（查询参数名仍为 latest_time，与前端约定一致）
 	var latestTime int64
 	if raw := strings.TrimSpace(ctx.Query("latest_time")); raw != "" {
 		t, err := strconv.ParseInt(raw, 10, 64)

@@ -149,6 +149,12 @@ func (s *videoService) PublishVideo(ctx context.Context, req dto.PublishReq) (*d
 	if s.videoCache != nil {
 		_ = s.videoCache.Del(ctx, video.ID)
 	}
+	// 7. 入热度榜（score=0），否则无人互动时 Feed 看不到新稿
+	if s.interact != nil {
+		if err := s.interact.AddToHotRank(ctx, video.ID); err != nil {
+			return nil, fmt.Errorf("add hot rank: %w", err)
+		}
+	}
 
 	return &dto.PublishResp{
 		VideoID:  video.ID,
@@ -203,72 +209,81 @@ func (s *videoService) PublishList(ctx context.Context, authorID, viewerID uint6
 	return out, nil
 }
 
-// Feed 按时间游标拉取推荐流，并批量填充作者信息。
+// Feed 按热度榜分页拉取推荐流；latestTime 复用为 ZSET offset（0=首页）。
 func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint64) (*dto.FeedResp, error) {
-	// 1. 确定时间游标；未传则从当前时间开始
-	cursor := time.Now()
-	if latestTime > 0 {
-		cursor = time.UnixMilli(latestTime)
+	offset := latestTime
+	if offset < 0 {
+		offset = 0
 	}
 
-	// 2. 按游标查询一页视频
-	videos, err := s.repo.GetVideosByLastTime(ctx, cursor)
+	// 1. 热度倒序取一页 ID，再批量取静态信息（保持榜序，缺库的跳过）
+	videoIDs, err := s.interact.ListHotVideoIDs(ctx, offset, int64(repository.FeedPageSize))
+	if err != nil {
+		return nil, fmt.Errorf("list hot video ids: %w", err)
+	}
+	infoByID, err := s.videoCache.BatchGet(ctx, videoIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list feed videos: %w", err)
 	}
 
-	if len(videos) == 0 {
-		return &dto.FeedResp{
-			NextTime:  0,
-			HasMore:   false,
-			VideoList: []dto.VideoItem{},
-		}, nil
-	}
-
-	// 3. 收集去重后的作者 ID / 视频 ID，批量查用户与关系，避免 N+1
-	authorIDs := make([]uint64, 0, len(videos))
-	videoIDs := make([]uint64, 0, len(videos))
-	seen := make(map[uint64]struct{}, len(videos))
-	for _, v := range videos {
-		videoIDs = append(videoIDs, v.ID)
-		if _, ok := seen[v.AuthorID]; ok {
+	infos := make([]cache.VideoInfoCache, 0, len(videoIDs))
+	authorIDs := make([]uint64, 0, len(videoIDs))
+	seen := make(map[uint64]struct{}, len(videoIDs))
+	for _, id := range videoIDs {
+		info, ok := infoByID[id]
+		if !ok {
 			continue
 		}
-		seen[v.AuthorID] = struct{}{}
-		authorIDs = append(authorIDs, v.AuthorID)
+		infos = append(infos, info)
+		if _, dup := seen[info.AuthorID]; dup {
+			continue
+		}
+		seen[info.AuthorID] = struct{}{}
+		authorIDs = append(authorIDs, info.AuthorID)
+	}
+	if len(infos) == 0 {
+		return &dto.FeedResp{VideoList: []dto.VideoItem{}}, nil
 	}
 
+	aliveIDs := make([]uint64, len(infos))
+	for i, info := range infos {
+		aliveIDs[i] = info.ID
+	}
+
+	// 2. 补作者 / 赞 / 计数 / 关注后组装
 	authorByID, err := s.userCache.BatchGet(ctx, authorIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list feed authors: %w", err)
 	}
-
-	likedMap, err := s.interact.BatchIsLiked(ctx, viewerID, videoIDs)
+	likedMap, err := s.interact.BatchIsLiked(ctx, viewerID, aliveIDs)
 	if err != nil {
-		return nil, fmt.Errorf("list viewer likes: %w", err)
+		return nil, fmt.Errorf("list liked videos: %w", err)
 	}
-	statsByID, err := s.interact.BatchGetStats(ctx, videoIDs)
+	statsByID, err := s.interact.BatchGetStats(ctx, aliveIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list video stats: %w", err)
 	}
 	followMap, err := s.followRepo.GetFollowedUserIDs(ctx, viewerID, authorIDs)
 	if err != nil {
-		return nil, fmt.Errorf("list viewer follows: %w", err)
+		return nil, fmt.Errorf("list followed authors: %w", err)
 	}
 
-	// 4. 组装列表并计算下一页游标
-	out := make([]dto.VideoItem, 0, len(videos))
-	for _, v := range videos {
-		var userProfile *cache.UserProfileCache
-		if p, ok := authorByID[v.AuthorID]; ok {
-			userProfile = &p
+	out := make([]dto.VideoItem, 0, len(infos))
+	for _, info := range infos {
+		var authorPtr *cache.UserProfileCache
+		if p, ok := authorByID[info.AuthorID]; ok {
+			authorPtr = &p
 		}
-		out = append(out, toVideoItem(v, userProfile, likedMap[v.ID], followMap[v.AuthorID], statsByID[v.ID]))
+		out = append(out, toVideoItemFromCache(info, authorPtr, likedMap[info.ID], followMap[info.AuthorID], statsByID[info.ID]))
 	}
 
+	nextTime := int64(0)
+	if len(videoIDs) >= repository.FeedPageSize {
+		nextTime = offset + int64(len(videoIDs))
+	}
 	return &dto.FeedResp{
-		NextTime:  out[len(out)-1].CreatedAt,
-		HasMore:   len(out) >= repository.FeedPageSize,
+		NextTime:  nextTime,
+		HasMore:   nextTime > 0,
 		VideoList: out,
 	}, nil
 }
@@ -277,6 +292,18 @@ func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint
 
 // toVideoItem 将视频与作者资料组装为前端所需的 VideoItem。
 func toVideoItem(v *model.Video, author *cache.UserProfileCache, liked, isFollow bool, stats cache.VideoStats) dto.VideoItem {
+	return toVideoItemFromCache(cache.VideoInfoCache{
+		ID:        v.ID,
+		AuthorID:  v.AuthorID,
+		PlayURL:   v.PlayURL,
+		CoverURL:  v.CoverURL,
+		Title:     v.Title,
+		CreatedAt: v.CreatedAt.UnixMilli(),
+	}, author, liked, isFollow, stats)
+}
+
+// toVideoItemFromCache 用静态缓存条目组装 VideoItem。
+func toVideoItemFromCache(v cache.VideoInfoCache, author *cache.UserProfileCache, liked, isFollow bool, stats cache.VideoStats) dto.VideoItem {
 	item := dto.VideoItem{
 		ID:            v.ID,
 		Author:        dto.VideoAuthor{ID: v.AuthorID},
@@ -286,7 +313,7 @@ func toVideoItem(v *model.Video, author *cache.UserProfileCache, liked, isFollow
 		FavoriteCount: stats.FavoriteCount,
 		CommentCount:  stats.CommentCount,
 		IsFavorite:    liked,
-		CreatedAt:     v.CreatedAt.UnixMilli(),
+		CreatedAt:     v.CreatedAt,
 	}
 	if author != nil {
 		item.Author = dto.VideoAuthor{

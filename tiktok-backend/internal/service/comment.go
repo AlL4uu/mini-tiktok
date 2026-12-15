@@ -2,15 +2,21 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
 	"mini-tiktok/internal/model"
+	kafkapkg "mini-tiktok/internal/pkg/kafka"
 	"mini-tiktok/internal/repository"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
+
+	"github.com/google/uuid"
 )
 
 const (
@@ -30,11 +36,14 @@ type CommentService interface {
 }
 
 // commentService 评论业务服务（发表/删除/列表）。
+// 评论本体同步写 MySQL；发表成功后异步投 Kafka，仅供消费者刷热度。
 type commentService struct {
 	commentRepo repository.CommentRepository
 	userCache   *cache.UserCache
 	videoCache  *cache.VideoCache
 	interact    *cache.InteractionCache
+	producer    *kafkapkg.Producer
+	topic       string
 }
 
 func NewCommentService(
@@ -42,23 +51,25 @@ func NewCommentService(
 	userCache *cache.UserCache,
 	videoCache *cache.VideoCache,
 	interact *cache.InteractionCache,
+	producer *kafkapkg.Producer,
+	topic string,
 ) CommentService {
 	return &commentService{
 		commentRepo: commentRepo,
 		userCache:   userCache,
 		videoCache:  videoCache,
 		interact:    interact,
+		producer:    producer,
+		topic:       topic,
 	}
 }
 
 // CommentList 按视频 ID 拉取评论列表，并批量填充评论者信息。
 func (s *commentService) CommentList(ctx context.Context, videoID uint64) ([]dto.CommentItem, error) {
-	// 1. 校验视频 ID
 	if videoID == 0 {
 		return nil, fmt.Errorf("invalid video_id")
 	}
 
-	// 2. 查询该视频下的评论
 	comments, err := s.commentRepo.ListByVideoID(ctx, videoID)
 	if err != nil {
 		return nil, fmt.Errorf("list comments: %w", err)
@@ -67,7 +78,6 @@ func (s *commentService) CommentList(ctx context.Context, videoID uint64) ([]dto
 		return []dto.CommentItem{}, nil
 	}
 
-	// 3. 去重收集评论者 ID，避免 N+1
 	userIDs := make([]uint64, 0, len(comments))
 	seen := make(map[uint64]struct{}, len(comments))
 	for _, c := range comments {
@@ -78,13 +88,11 @@ func (s *commentService) CommentList(ctx context.Context, videoID uint64) ([]dto
 		userIDs = append(userIDs, c.UserID)
 	}
 
-	// 4. 批量查评论者静态资料（旁路缓存）
 	userByID, err := s.userCache.BatchGet(ctx, userIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list commenters: %w", err)
 	}
 
-	// 5. 组装评论项列表
 	out := make([]dto.CommentItem, 0, len(comments))
 	for _, c := range comments {
 		var profile *cache.UserProfileCache
@@ -98,24 +106,22 @@ func (s *commentService) CommentList(ctx context.Context, videoID uint64) ([]dto
 
 // CommentAction 对评论执行发表或删除。
 func (s *commentService) CommentAction(ctx context.Context, userID uint64, req *dto.CommentActionReq) (*dto.CommentItem, error) {
-	// 1. 校验请求参数
 	if userID == 0 || req == nil || req.VideoID == 0 {
 		return nil, fmt.Errorf("invalid comment request")
 	}
 
-	// 2. 旁路缓存确认目标视频存在
 	videos, err := s.videoCache.BatchGet(ctx, []uint64{req.VideoID})
 	if err != nil {
 		return nil, fmt.Errorf("get video: %w", err)
 	}
-	if _, ok := videos[req.VideoID]; !ok {
+	video, ok := videos[req.VideoID]
+	if !ok {
 		return nil, ErrVideoNotFound
 	}
 
-	// 3. 按 action_type 分发创建 / 删除
 	switch req.ActionType {
 	case dto.CommentActionCreate:
-		return s.create(ctx, userID, req)
+		return s.create(ctx, userID, video.AuthorID, req)
 	case dto.CommentActionDelete:
 		return nil, s.delete(ctx, userID, req)
 	default:
@@ -123,27 +129,24 @@ func (s *commentService) CommentAction(ctx context.Context, userID uint64, req *
 	}
 }
 
-// create 校验正文后创建评论，并返回带评论者信息的项。
-func (s *commentService) create(ctx context.Context, userID uint64, req *dto.CommentActionReq) (*dto.CommentItem, error) {
-	// 1. 去除首尾空白并校验字数范围
+func (s *commentService) create(ctx context.Context, userID, authorID uint64, req *dto.CommentActionReq) (*dto.CommentItem, error) {
 	text := strings.TrimSpace(req.CommentText)
 	n := utf8.RuneCountInString(text)
 	if n < minCommentLen || n > maxCommentLen {
 		return nil, ErrCommentTextInvalid
 	}
 
-	// 2. 落库创建评论
 	c, err := s.commentRepo.Create(ctx, userID, req.VideoID, text)
 	if err != nil {
 		return nil, fmt.Errorf("create comment: %w", err)
 	}
 
-	// 3. 库成功后再拨 Redis 计数；失败不影响评论结果
 	if err := s.interact.IncrCommentCount(ctx, req.VideoID, 1); err != nil {
 		log.Printf("incr comment_count video=%d: %v", req.VideoID, err)
 	}
 
-	// 4. 查询评论者资料并组装返回项
+	s.publishCommentEvent(ctx, userID, req.VideoID, authorID)
+
 	profiles, err := s.userCache.BatchGet(ctx, []uint64{userID})
 	if err != nil {
 		return nil, fmt.Errorf("get commenter: %w", err)
@@ -156,14 +159,31 @@ func (s *commentService) create(ctx context.Context, userID uint64, req *dto.Com
 	return &item, nil
 }
 
-// delete 删除当前用户在指定视频下的评论。
+func (s *commentService) publishCommentEvent(ctx context.Context, userID, videoID, authorID uint64) {
+	event := dto.InteractionEvent{
+		EventID:   uuid.NewString(),
+		EventType: dto.EventTypeComment,
+		UserID:    userID,
+		VideoID:   videoID,
+		AuthorID:  authorID,
+		Timestamp: time.Now().UnixMilli(),
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		log.Printf("marshal comment event video=%d: %v", videoID, err)
+		return
+	}
+	key := []byte(strconv.FormatUint(videoID, 10))
+	if err := s.producer.Publish(ctx, s.topic, key, payload); err != nil {
+		log.Printf("publish comment event video=%d: %v", videoID, err)
+	}
+}
+
 func (s *commentService) delete(ctx context.Context, userID uint64, req *dto.CommentActionReq) error {
-	// 1. 删除操作必须带评论 ID
 	if req.CommentID == 0 {
 		return ErrCommentIDRequired
 	}
 
-	// 2. 执行删除；不存在则映射为业务错误
 	if err := s.commentRepo.Delete(ctx, userID, req.CommentID, req.VideoID); err != nil {
 		if errors.Is(err, repository.ErrCommentNotFound) {
 			return ErrCommentNotFound
@@ -171,14 +191,12 @@ func (s *commentService) delete(ctx context.Context, userID uint64, req *dto.Com
 		return fmt.Errorf("delete comment: %w", err)
 	}
 
-	// 3. 库成功后再拨 Redis 计数；失败不影响删除结果
 	if err := s.interact.IncrCommentCount(ctx, req.VideoID, -1); err != nil {
 		log.Printf("decr comment_count video=%d: %v", req.VideoID, err)
 	}
 	return nil
 }
 
-// toCommentItem 将评论与用户静态资料组装为 CommentItem；用户缺失时用占位信息。
 func toCommentItem(c *model.Comment, u *cache.UserProfileCache) dto.CommentItem {
 	item := dto.CommentItem{
 		ID:        c.ID,

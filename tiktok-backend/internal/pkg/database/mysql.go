@@ -44,3 +44,15 @@ func InitMySQL(dsn string) (*gorm.DB, error) {
 	}
 	return db, nil
 }
+
+// Close 关闭底层 sql.DB 连接池。
+func Close(db *gorm.DB) error {
+	if db == nil {
+		return nil
+	}
+	sqlDB, err := db.DB()
+	if err != nil {
+		return err
+	}
+	return sqlDB.Close()
+}
