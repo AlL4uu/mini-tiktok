@@ -29,6 +29,35 @@ services:
     volumes:
       - redis_data:/data
 
+  minio:
+    # 官方 minio/minio、quay.io/minio/minio 已不可公开拉取
+    image: cgr.dev/chainguard/minio:latest
+    container_name: tiktok_minio
+    restart: always
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: abcd1234
+    ports:
+      - "9000:9000" # API
+      - "9001:9001" # Console
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+
+  # 自动创建 public 桶，保证前端可直接通过 URL 播放视频和加载封面
+  minio-init:
+    image: cgr.dev/chainguard/minio-client:latest-dev
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      sleep 3;
+      /usr/bin/mc alias set myminio http://minio:9000 admin abcd1234;
+      /usr/bin/mc mb --ignore-existing myminio/tiktok-mvp;
+      /usr/bin/mc anonymous set download myminio/tiktok-mvp;
+      exit 0;
+      "
+
   # KRaft 单节点；容器内连 kafka:29092，宿主机连 localhost:9094
   kafka:
     image: apache/kafka:3.9.1
@@ -61,3 +90,4 @@ services:
 volumes:
   mysql_data:
   redis_data:
+  minio_data:
