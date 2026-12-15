@@ -17,16 +17,16 @@
 已完成 MVP 主链路：
 
 - **用户**：注册 / 登录、JWT 鉴权（强 / 弱）、用户信息
-- **视频**：Feed 游标拉取、投稿上传（MinIO）、发布列表
+- **视频**：热度 Feed、投稿上传（MinIO）、发布列表
 - **互动**：点赞 / 取消点赞、点赞列表
-  - 写路径：`Redis Lua`（实时态）→ `Kafka` → Worker 异步落 MySQL
-  - 读路径：列表 / Feed 的已赞与计数走 Redis
+  - 写路径：`Redis Lua`（实时态）→ `Kafka` → Worker 异步落 MySQL + 刷热度
+  - 读路径：列表 / Feed 的已赞与计数走 Redis；Feed 按 `feed:hot_rank` 出流
 - **社交**：关注 / 取关、关注列表、粉丝列表
-- **评论**：发表 / 删除、评论列表（库成功后同步 Redis 评论计数）
+- **评论**：发表 / 删除、评论列表（库成功后同步 Redis 评论计数；发评另投 Kafka 只刷热度）
 - **缓存**：
   - 用户 / 视频静态信息旁路缓存（故障可降级 DB）
-  - 互动：点赞 Set + 视频 stats Hash（Lua 原子写）；Kafka 消费幂等 `kafka:dedup`
-  - 投稿后失效视频静态缓存；JWT 会话白名单（登出 / 改密踢全端）
+  - 互动：点赞 Set + 视频 stats Hash（Lua 原子写）；Kafka 消费幂等 `kafka:dedup`；热度 ZSet `feed:hot_rank`
+  - 投稿后入热度榜并失效视频静态缓存；JWT 会话白名单（登出 / 改密踢全端）
 - **前端**：完整页面 + Mock 模式（默认可脱离后端联调）
 
 ## 仓库结构
@@ -147,7 +147,8 @@ npm run dev
 ## 开发说明
 
 - 后端分层：`web → service → repository / cache`，鉴权在 middleware，Handler 不持有 JWT secret
-- 点赞路径：`InteractionCache.LikeOrUnlike`（Lua）有变更后投 Kafka；Worker `SetNX` 幂等后写 MySQL
-- 评论仍同步写库，成功后 `IncrCommentCount`；暂不走 Kafka
-- Redis Key 约定：`user:info` / `video:info` / `video:liked:set` / `video:stats` / `auth:sess` / `kafka:dedup`
+- 点赞路径：`InteractionCache.LikeOrUnlike`（Lua）有变更后投 Kafka；Worker `SetNX` 幂等后写 MySQL，并 `IncrHotRank`
+- 评论仍同步写库，成功后 `IncrCommentCount`，并投 `comment` 事件只刷热度（+5）
+- Feed：`ZRevRange feed:hot_rank`；`latest_time`/`next_time` 表示 offset
+- Redis Key 约定：`user:info` / `video:info` / `video:liked:set` / `video:stats` / `feed:hot_rank` / `auth:sess` / `kafka:dedup`
 - 前端详情也可参考 [`tiktok-frontend/README.md`](tiktok-frontend/README.md)
