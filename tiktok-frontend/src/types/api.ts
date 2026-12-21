@@ -50,3 +50,7 @@ export type FeedData = {
   next_time: number
   video_list: Video[]
 }
+
+export type UpdateAvatarData = {
+  avatar_url: string
+}

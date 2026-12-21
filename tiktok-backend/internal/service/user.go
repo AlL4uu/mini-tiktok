@@ -4,16 +4,22 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
+	"strings"
+	"time"
+
 	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
 	"mini-tiktok/internal/model"
 	"mini-tiktok/internal/pkg/jwt"
+	"mini-tiktok/internal/pkg/storage"
 	"mini-tiktok/internal/repository"
 
-	"time"
-
+	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 )
+
+const maxAvatarSize = 2 << 20 // 2MB
 
 var (
 	ErrUserExists         = errors.New("username already exists")
@@ -25,6 +31,8 @@ var (
 	ErrWrongOldPassword = errors.New("wrong old password")
 	// ErrSamePassword 新旧密码相同
 	ErrSamePassword = errors.New("new password same as old")
+	// ErrInvalidAvatar 头像类型或大小不合法
+	ErrInvalidAvatar = errors.New("invalid avatar")
 )
 
 type UserService interface {
@@ -34,6 +42,7 @@ type UserService interface {
 	ChangePassword(ctx context.Context, userID uint64, req *dto.ChangePasswordReq) error
 	// GetUserInfo targetUserID=要查看的用户；viewerUserID=当前登录用户（0=游客）
 	GetUserInfo(ctx context.Context, targetUserID, viewerUserID uint64) (*dto.UserInfoResp, error)
+	UpdateAvatar(ctx context.Context, userID uint64, req *dto.UpdateAvatarReq) (*dto.UpdateAvatarResp, error)
 }
 
 // userService 用户业务服务（注册/登录/资料）。
@@ -42,6 +51,7 @@ type userService struct {
 	followRepo repository.RelationRepository
 	userCache  *cache.UserCache
 	sessions   *cache.AuthSession
+	store      storage.ObjectStorage
 	jwtSecret  string
 	tokenTTL   time.Duration
 }
@@ -51,7 +61,7 @@ func NewUserService(
 	followRepo repository.RelationRepository,
 	userCache *cache.UserCache,
 	sessions *cache.AuthSession,
-
+	store storage.ObjectStorage,
 	jwtSecret string,
 	tokenTTL time.Duration,
 ) UserService {
@@ -60,6 +70,7 @@ func NewUserService(
 		followRepo: followRepo,
 		userCache:  userCache,
 		sessions:   sessions,
+		store:      store,
 		jwtSecret:  jwtSecret,
 		tokenTTL:   tokenTTL,
 	}
@@ -223,6 +234,52 @@ func (s *userService) GetUserInfo(ctx context.Context, targetUserID, viewerUserI
 	}, nil
 }
 
+// UpdateAvatar 校验 JPG/PNG 且 ≤2MB → MinIO → MySQL → 删缓存。
+func (s *userService) UpdateAvatar(ctx context.Context, userID uint64, req *dto.UpdateAvatarReq) (*dto.UpdateAvatarResp, error) {
+	if userID == 0 || req == nil || req.Reader == nil {
+		return nil, ErrInvalidAvatar
+	}
+	ext, mime, ok := avatarFormat(req.ContentType, req.Filename)
+	if !ok || req.Size <= 0 || req.Size > maxAvatarSize {
+		return nil, ErrInvalidAvatar
+	}
+
+	if _, err := s.repo.GetByID(ctx, userID); err != nil {
+		if errors.Is(err, repository.ErrUserNotFound) {
+			return nil, ErrUserNotFound
+		}
+		return nil, fmt.Errorf("get user: %w", err)
+	}
+
+	day := time.Now().Format("20060102")
+	objectKey := fmt.Sprintf("avatars/%s/%s%s", day, uuid.NewString(), ext)
+	out, err := s.store.PutObject(ctx, storage.PutObjectInput{
+		ObjectName:  objectKey,
+		Reader:      req.Reader,
+		ObjectSize:  req.Size,
+		ContentType: mime,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("upload avatar: %w", err)
+	}
+
+	if err := s.repo.UpdateAvatar(ctx, userID, out.URL); err != nil {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.store.RemoveObject(cleanCtx, storage.RemoveObjectInput{ObjectName: objectKey})
+		if errors.Is(err, repository.ErrUserNotFound) {
+			return nil, ErrUserNotFound
+		}
+		return nil, fmt.Errorf("update avatar: %w", err)
+	}
+
+	if s.userCache != nil {
+		_ = s.userCache.Delete(ctx, userID)
+	}
+
+	return &dto.UpdateAvatarResp{AvatarURL: out.URL}, nil
+}
+
 // issueAuth 签发 JWT 并写入 Redis 会话白名单。
 func (s *userService) issueAuth(ctx context.Context, userID uint64) (*dto.AuthResp, error) {
 	tok, err := jwt.GenerateToken(s.jwtSecret, s.tokenTTL, userID)
@@ -239,4 +296,23 @@ func (s *userService) issueAuth(ctx context.Context, userID uint64) (*dto.AuthRe
 		UserID: userID,
 		Token:  tok.Signed,
 	}, nil
+}
+
+// avatarFormat 仅允许 JPG/PNG；返回扩展名、规范化 MIME。
+func avatarFormat(contentType, filename string) (ext, mime string, ok bool) {
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	switch ct {
+	case "image/jpeg", "image/jpg":
+		return ".jpg", "image/jpeg", true
+	case "image/png":
+		return ".png", "image/png", true
+	}
+
+	switch strings.ToLower(path.Ext(filename)) {
+	case ".jpg", ".jpeg":
+		return ".jpg", "image/jpeg", true
+	case ".png":
+		return ".png", "image/png", true
+	}
+	return "", "", false
 }

@@ -19,6 +19,7 @@ type UserRepository interface {
 	GetByID(ctx context.Context, id uint64) (*model.User, error)
 	GetByIDs(ctx context.Context, ids []uint64) ([]*model.User, error)
 	UpdatePasswordHash(ctx context.Context, userID uint64, passwordHash string) error
+	UpdateAvatar(ctx context.Context, userID uint64, avatarURL string) error
 }
 
 // userRepository 用户表访问。
@@ -97,6 +98,21 @@ func (repo *userRepository) UpdatePasswordHash(ctx context.Context, userID uint6
 		Model(&model.User{}).
 		Where("id = ?", userID).
 		Update("password_hash", passwordHash)
+	if res.Error != nil {
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		return ErrUserNotFound
+	}
+	return nil
+}
+
+// UpdateAvatar 更新用户头像 URL；影响行数为 0 时视为用户不存在。
+func (repo *userRepository) UpdateAvatar(ctx context.Context, userID uint64, avatarURL string) error {
+	res := repo.db.WithContext(ctx).
+		Model(&model.User{}).
+		Where("id = ?", userID).
+		Update("avatar", avatarURL)
 	if res.Error != nil {
 		return res.Error
 	}

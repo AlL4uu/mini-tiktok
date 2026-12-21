@@ -1,4 +1,4 @@
-import type { AuthData, Comment, FeedData, User, Video } from '../types/api'
+import type { AuthData, Comment, FeedData, UpdateAvatarData, User, Video } from '../types/api'
 import { getToken } from '../lib/storage'
 import { request } from './client'
 import { mockApi, mockSetSession } from './mock'
@@ -42,6 +42,18 @@ export const api = {
     if (useMock) return mockApi.getFeed(latestTime)
     return request<FeedData>('/api/v1/feed', {
       query: { latest_time: latestTime },
+    })
+  },
+
+  async updateAvatar(file: File): Promise<UpdateAvatarData> {
+    syncMockSession()
+    if (useMock) return mockApi.updateAvatar(file)
+    const formData = new FormData()
+    formData.append('avatar', file)
+    return request<UpdateAvatarData>('/api/v1/user/avatar', {
+      method: 'POST',
+      auth: 'required',
+      formData,
     })
   },
 
