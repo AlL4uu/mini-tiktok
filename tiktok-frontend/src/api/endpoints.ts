@@ -45,6 +45,16 @@ export const api = {
     })
   },
 
+  /** 关注信息流（强鉴权）；latest_time 为上一页末条 created_at 毫秒 */
+  async getFollowFeed(latestTime?: number): Promise<FeedData> {
+    syncMockSession()
+    if (useMock) return mockApi.getFollowFeed(latestTime)
+    return request<FeedData>('/api/v1/feed/follow', {
+      auth: 'required',
+      query: { latest_time: latestTime },
+    })
+  },
+
   async updateAvatar(file: File): Promise<UpdateAvatarData> {
     syncMockSession()
     if (useMock) return mockApi.updateAvatar(file)

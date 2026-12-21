@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"mini-tiktok/internal/model"
+	"time"
 
 	"gorm.io/gorm"
 )
@@ -18,6 +19,8 @@ type VideoRepository interface {
 	GetVideoByID(ctx context.Context, id uint64) (*model.Video, error)
 	GetVideosByIDs(ctx context.Context, ids []uint64) ([]*model.Video, error)
 	GetVideosByAuthorID(ctx context.Context, authorID uint64) ([]*model.Video, error)
+	// ListByAuthorIDs 关注流：多作者按 created_at 倒序；before 为零值表示首页，否则取更早一页。
+	ListByAuthorIDs(ctx context.Context, authorIDs []uint64, before time.Time, limit int) ([]*model.Video, error)
 }
 
 // videoRepository 视频表访问。
@@ -73,4 +76,19 @@ func (r *videoRepository) GetVideosByAuthorID(ctx context.Context, authorID uint
 		return nil, err
 	}
 	return videos, nil
+}
+
+// ListByAuthorIDs 拉取多个作者的视频，按发布时间倒序分页。
+func (r *videoRepository) ListByAuthorIDs(ctx context.Context, authorIDs []uint64, before time.Time, limit int) ([]*model.Video, error) {
+	if len(authorIDs) == 0 || limit <= 0 {
+		return nil, nil
+	}
+
+	q := r.db.WithContext(ctx).Where("author_id IN ?", authorIDs)
+	if !before.IsZero() {
+		q = q.Where("created_at < ?", before)
+	}
+	var videos []*model.Video
+	err := q.Order("created_at DESC").Limit(limit).Find(&videos).Error
+	return videos, err
 }
