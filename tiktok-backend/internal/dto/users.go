@@ -1,5 +1,7 @@
 package dto
 
+import "io"
+
 // RegisterReq 用户注册请求体。
 type RegisterReq struct {
 	Username string `json:"username" binding:"required,min=3,max=32"`
@@ -33,4 +35,17 @@ type UserInfoResp struct {
 	FollowerCount  int64  `json:"follower_count"`
 	TotalFavorited int64  `json:"total_favorited"`
 	IsFollow       bool   `json:"is_follow"` // 计算字段：viewer 是否已关注该用户
+}
+
+// UpdateAvatarReq 更新头像请求（multipart 文件流，由 handler 组装）。
+type UpdateAvatarReq struct {
+	Reader      io.Reader `json:"-"`
+	Size        int64     `json:"size"`
+	ContentType string    `json:"content_type"`
+	Filename    string    `json:"filename"`
+}
+
+// UpdateAvatarResp 更新头像成功后的返回体。
+type UpdateAvatarResp struct {
+	AvatarURL string `json:"avatar_url"`
 }

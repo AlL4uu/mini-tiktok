@@ -1,4 +1,4 @@
-import type { AuthData, Comment, FeedData, User, Video } from '../types/api'
+import type { AuthData, Comment, FeedData, UpdateAvatarData, User, Video } from '../types/api'
 import { ApiError } from './client'
 
 const SAMPLE_COVER = '/feed-cover.jpg'
@@ -172,6 +172,26 @@ export const mockApi = {
       .map((v) => withVideoFlags(v, currentUserId))
     const next_time = list.length ? list[list.length - 1].created_at : 0
     return { next_time, video_list: list }
+  },
+
+  async updateAvatar(file: File): Promise<UpdateAvatarData> {
+    await delay(280)
+    const userId = requireUser()
+    const okType =
+      file.type === 'image/jpeg' ||
+      file.type === 'image/jpg' ||
+      file.type === 'image/png' ||
+      /\.(jpe?g|png)$/i.test(file.name)
+    if (!okType || file.size <= 0 || file.size > 2 * 1024 * 1024) {
+      throw new ApiError(40001, '头像须为 JPG/PNG 且不超过 2MB')
+    }
+    const avatar = URL.createObjectURL(file)
+    const user = findUser(userId)
+    user.avatar = avatar
+    for (const v of db.videos) {
+      if (v.author.id === userId) v.author.avatar = avatar
+    }
+    return { avatar_url: avatar }
   },
 
   async publish(video: File, title: string): Promise<{ video_id: number; play_url: string; cover_url: string }> {

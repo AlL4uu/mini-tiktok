@@ -82,7 +82,7 @@ func Run() error {
 	topic := cfg.Kafka.InteractionTopic
 
 	// 2. 装配业务 Service / Handler / 路由
-	userSvc := service.NewUserService(userRepo, followRepo, userCache, authSession, cfg.JWT.Secret, cfg.JWT.TTL)
+	userSvc := service.NewUserService(userRepo, followRepo, userCache, authSession, store, cfg.JWT.Secret, cfg.JWT.TTL)
 	videoSvc := service.NewVideoService(store, videoRepo, favRepo, followRepo, userCache, videoCache, interact)
 	favSvc := service.NewFavoriteService(favRepo, followRepo, userCache, videoCache, interact, producer, topic)
 	followSvc := service.NewRelationService(followRepo, userRepo, userCache)
