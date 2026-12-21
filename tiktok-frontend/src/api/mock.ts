@@ -174,6 +174,24 @@ export const mockApi = {
     return { next_time, video_list: list }
   },
 
+  async getFollowFeed(latestTime?: number): Promise<FeedData> {
+    await delay()
+    const userId = requireUser()
+    const following = new Set(
+      [...db.follows]
+        .filter((k) => k.startsWith(`${userId}:`))
+        .map((k) => Number(k.split(':')[1])),
+    )
+    const cursor = latestTime && latestTime > 0 ? latestTime : Number.MAX_SAFE_INTEGER
+    const list = db.videos
+      .filter((v) => following.has(v.author.id) && v.created_at < cursor)
+      .sort((a, b) => b.created_at - a.created_at)
+      .slice(0, 10)
+      .map((v) => withVideoFlags(v, currentUserId))
+    const next_time = list.length === 10 ? list[list.length - 1].created_at : 0
+    return { next_time, video_list: list }
+  },
+
   async updateAvatar(file: File): Promise<UpdateAvatarData> {
     await delay(280)
     const userId = requireUser()

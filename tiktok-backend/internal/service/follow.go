@@ -80,58 +80,19 @@ func (s *relationService) FollowList(ctx context.Context, targetUserID, viewerID
 		return nil, fmt.Errorf("list following ids: %w", err)
 	}
 
-	// 3. 组装带关注状态的用户信息列表
-	return s.assembleUserList(ctx, ids, viewerID)
+	return assembleUserInfos(ctx, s.userCache, s.followRepo, ids, viewerID)
 }
 
 // FollowerList 返回目标用户的粉丝列表，并标记观众是否已关注其中用户。
 func (s *relationService) FollowerList(ctx context.Context, targetUserID, viewerID uint64) ([]dto.UserInfoResp, error) {
-	// 1. 校验目标用户 ID
 	if targetUserID == 0 {
 		return nil, fmt.Errorf("invalid user_id")
 	}
 
-	// 2. 查询其粉丝的用户 ID 列表
 	ids, err := s.followRepo.ListFollowerIDs(ctx, targetUserID)
 	if err != nil {
 		return nil, fmt.Errorf("list follower ids: %w", err)
 	}
 
-	// 3. 组装带关注状态的用户信息列表
-	return s.assembleUserList(ctx, ids, viewerID)
-}
-
-// assembleUserList 按给定 ID 顺序批量拉取静态资料，并填充观众的关注状态（动态计数留给 user:stats）。
-func (s *relationService) assembleUserList(ctx context.Context, orderedIDs []uint64, viewerID uint64) ([]dto.UserInfoResp, error) {
-	if len(orderedIDs) == 0 {
-		return []dto.UserInfoResp{}, nil
-	}
-
-	// 1. 一行拿齐用户头像/昵称
-	userByID, err := s.userCache.BatchGet(ctx, orderedIDs)
-	if err != nil {
-		return nil, err
-	}
-
-	// 2. 批量查询观众对这些用户的关注状态
-	followMap, err := s.followRepo.GetFollowedUserIDs(ctx, viewerID, orderedIDs)
-	if err != nil {
-		return nil, fmt.Errorf("list followed: %w", err)
-	}
-
-	// 3. 按原 ID 顺序组装响应（缺失用户跳过）
-	out := make([]dto.UserInfoResp, 0, len(orderedIDs))
-	for _, id := range orderedIDs {
-		u, ok := userByID[id]
-		if !ok {
-			continue
-		}
-		out = append(out, dto.UserInfoResp{
-			ID:       u.ID,
-			Username: u.Username,
-			Avatar:   u.Avatar,
-			IsFollow: followMap[u.ID],
-		})
-	}
-	return out, nil
+	return assembleUserInfos(ctx, s.userCache, s.followRepo, ids, viewerID)
 }

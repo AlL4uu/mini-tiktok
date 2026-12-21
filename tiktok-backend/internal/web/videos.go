@@ -37,6 +37,7 @@ func (h *VideoHandler) RegisterRoutes(g *RouteGroups) {
 	g.Optional.GET("/publish/list", h.PublishList) // 弱鉴权：游客可刷；登录态留给 is_favorite / is_follow
 
 	g.Required.POST("/publish/action", h.Publish) // 强鉴权：必须登录才能投稿
+	g.Required.GET("/feed/follow", h.FollowFeed)  // 强鉴权：关注信息流
 }
 
 // Publish 处理视频投稿上传。
@@ -147,5 +148,31 @@ func (h *VideoHandler) Feed(ctx *gin.Context) {
 	}
 
 	// 3. 返回 Feed 结果
+	response.OK(ctx, resp)
+}
+
+// FollowFeed 关注信息流；latest_time 为上一页末条 created_at 毫秒（首页省略或 0）。
+func (h *VideoHandler) FollowFeed(ctx *gin.Context) {
+	viewerID, ok := middleware.CurrentUserID(ctx)
+	if !ok {
+		response.Fail(ctx, response.CodeUnauthorized, "请先登录")
+		return
+	}
+
+	var latestTime int64
+	if raw := strings.TrimSpace(ctx.Query("latest_time")); raw != "" {
+		t, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || t < 0 {
+			response.Fail(ctx, response.CodeInvalidParam, "latest_time 格式不正确")
+			return
+		}
+		latestTime = t
+	}
+
+	resp, err := h.svc.FollowFeed(ctx.Request.Context(), latestTime, viewerID)
+	if err != nil {
+		response.Fail(ctx, response.CodeServerError, "获取关注视频失败，请稍后重试")
+		return
+	}
 	response.OK(ctx, resp)
 }

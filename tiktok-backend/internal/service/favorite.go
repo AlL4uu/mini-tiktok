@@ -109,7 +109,7 @@ func (s *favoriteService) FavoriteAction(ctx context.Context, userID uint64, req
 	return nil
 }
 
-// FavoriteList 返回目标用户喜欢的视频列表，并填充观众的点赞状态。
+// FavoriteList 返回目标用户喜欢的视频列表，并填充观众点赞/关注与实时计数。
 func (s *favoriteService) FavoriteList(ctx context.Context, targetUserID, viewerID uint64) ([]dto.VideoItem, error) {
 	if targetUserID == 0 {
 		return nil, fmt.Errorf("invalid user_id")
@@ -119,48 +119,10 @@ func (s *favoriteService) FavoriteList(ctx context.Context, targetUserID, viewer
 	if err != nil {
 		return nil, fmt.Errorf("list liked videos: %w", err)
 	}
-	if len(videos) == 0 {
-		return []dto.VideoItem{}, nil
-	}
-
-	authorIDs := make([]uint64, 0, len(videos))
-	videoIDs := make([]uint64, 0, len(videos))
-	seen := make(map[uint64]struct{}, len(videos))
+	ids := make([]uint64, 0, len(videos))
 	for _, v := range videos {
-		videoIDs = append(videoIDs, v.ID)
-		if _, ok := seen[v.AuthorID]; ok {
-			continue
-		}
-		seen[v.AuthorID] = struct{}{}
-		authorIDs = append(authorIDs, v.AuthorID)
+		ids = append(ids, v.ID)
 	}
 
-	authorById, err := s.userCache.BatchGet(ctx, authorIDs)
-	if err != nil {
-		return nil, fmt.Errorf("list authors: %w", err)
-	}
-
-	likedMap, err := s.interact.BatchIsLiked(ctx, viewerID, videoIDs)
-	if err != nil {
-		return nil, fmt.Errorf("list viewer likes: %w", err)
-	}
-	statsByID, err := s.interact.BatchGetStats(ctx, videoIDs)
-	if err != nil {
-		return nil, fmt.Errorf("list video stats: %w", err)
-	}
-
-	followMap, err := s.followRepo.GetFollowedUserIDs(ctx, viewerID, authorIDs)
-	if err != nil {
-		return nil, fmt.Errorf("list viewer follows: %w", err)
-	}
-
-	out := make([]dto.VideoItem, 0, len(videos))
-	for _, v := range videos {
-		var userProfile *cache.UserProfileCache
-		if p, ok := authorById[v.AuthorID]; ok {
-			userProfile = &p
-		}
-		out = append(out, toVideoItem(v, userProfile, likedMap[v.ID], followMap[v.AuthorID], statsByID[v.ID]))
-	}
-	return out, nil
+	return assembleVideoItems(ctx, s.videoCache, s.userCache, s.interact, s.followRepo, ids, viewerID, false)
 }
