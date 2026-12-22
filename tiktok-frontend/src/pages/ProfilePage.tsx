@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import { Swiper, SwiperSlide } from 'swiper/react'
 import type { Swiper as SwiperType } from 'swiper'
@@ -9,6 +9,7 @@ import { Avatar } from '../components/Avatar'
 import { VideoCover } from '../components/VideoCover'
 import { VideoSlide } from '../components/VideoSlide'
 import { formatCount } from '../lib/format'
+import { toast } from '../lib/toast'
 import type { User, Video } from '../types/api'
 import 'swiper/css'
 
@@ -28,6 +29,8 @@ export function ProfilePage() {
   const [listLoading, setListLoading] = useState(true)
   const [playerIndex, setPlayerIndex] = useState<number | null>(null)
   const [activeIndex, setActiveIndex] = useState(0)
+  const [avatarUploading, setAvatarUploading] = useState(false)
+  const avatarInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     if (isMeRoute && !requireAuth('/me')) return
@@ -94,6 +97,29 @@ export function ProfilePage() {
     }
   }
 
+  async function onAvatarSelected(file: File | undefined) {
+    if (!file || !requireAuth('/me')) return
+    const okType =
+      file.type === 'image/jpeg' ||
+      file.type === 'image/png' ||
+      /\.(jpe?g|png)$/i.test(file.name)
+    if (!okType || file.size <= 0 || file.size > 2 * 1024 * 1024) {
+      toast('头像须为 JPG/PNG 且不超过 2MB')
+      return
+    }
+    setAvatarUploading(true)
+    try {
+      const data = await api.updateAvatar(file)
+      setUser((prev) => (prev ? { ...prev, avatar: data.avatar_url } : prev))
+      toast('头像已更新')
+    } catch (err) {
+      handleApiError(err, () => requireAuth('/me'))
+    } finally {
+      setAvatarUploading(false)
+      if (avatarInputRef.current) avatarInputRef.current.value = ''
+    }
+  }
+
   function openPlayer(index: number) {
     setActiveIndex(index)
     setPlayerIndex(index)
@@ -128,7 +154,27 @@ export function ProfilePage() {
 
       {user && (
         <section className="profile-card">
-          <Avatar name={user.username} src={user.avatar} size={72} />
+          {isMeRoute ? (
+            <button
+              type="button"
+              className="avatar-edit"
+              disabled={avatarUploading}
+              aria-label="更换头像"
+              onClick={() => avatarInputRef.current?.click()}
+            >
+              <Avatar name={user.username} src={user.avatar} size={72} />
+              <span className="avatar-edit-tip">{avatarUploading ? '上传中' : '换头像'}</span>
+              <input
+                ref={avatarInputRef}
+                type="file"
+                accept="image/jpeg,image/png,.jpg,.jpeg,.png"
+                hidden
+                onChange={(e) => void onAvatarSelected(e.target.files?.[0])}
+              />
+            </button>
+          ) : (
+            <Avatar name={user.username} src={user.avatar} size={72} />
+          )}
           <div>
             <h2>@{user.username}</h2>
             <div className="stat-row">

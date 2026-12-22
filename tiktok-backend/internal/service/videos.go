@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
 	"mini-tiktok/internal/model"
+	kafkapkg "mini-tiktok/internal/pkg/kafka"
 	"mini-tiktok/internal/pkg/storage"
 	"mini-tiktok/internal/repository"
 	"os"
@@ -19,25 +21,47 @@ import (
 type VideoService interface {
 	PublishVideo(ctx context.Context, req dto.PublishReq) (*dto.PublishResp, error)
 	Feed(ctx context.Context, latestTime int64, viewerID uint64) (*dto.FeedResp, error)
+	FollowFeed(ctx context.Context, latestTime int64, viewerID uint64) (*dto.FeedResp, error)
 	PublishList(ctx context.Context, authorID, viewerID uint64) ([]dto.VideoItem, error)
 }
 
 // videoService 视频业务服务（投稿/Feed/作品列表）；启动时探测 ffmpeg。
 type videoService struct {
-	store    storage.ObjectStorage
-	repo     repository.VideoRepository
-	userRepo repository.UserRepository
-
-	hasFFmpeg bool // 启动时 LookPath 一次；未安装则跳过抽帧，避免每次白跑 exec
+	store           storage.ObjectStorage
+	repo            repository.VideoRepository
+	favRepo         repository.FavoriteRepository
+	followRepo      repository.RelationRepository
+	userCache       *cache.UserCache
+	videoCache      *cache.VideoCache
+	interact        *cache.InteractionCache
+	producer        *kafkapkg.Producer
+	searchSyncTopic string
+	hasFFmpeg       bool // 启动时 LookPath 一次；未安装则跳过抽帧，避免每次白跑 exec
 }
 
-func NewVideoService(store storage.ObjectStorage, repo repository.VideoRepository, userRepo repository.UserRepository) VideoService {
+func NewVideoService(
+	store storage.ObjectStorage,
+	repo repository.VideoRepository,
+	favRepo repository.FavoriteRepository,
+	followRepo repository.RelationRepository,
+	userCache *cache.UserCache,
+	videoCache *cache.VideoCache,
+	interact *cache.InteractionCache,
+	producer *kafkapkg.Producer,
+	searchSyncTopic string,
+) VideoService {
 	_, err := exec.LookPath("ffmpeg")
 	return &videoService{
-		store:     store,
-		repo:      repo,
-		userRepo:  userRepo,
-		hasFFmpeg: err == nil,
+		store:           store,
+		repo:            repo,
+		favRepo:         favRepo,
+		followRepo:      followRepo,
+		userCache:       userCache,
+		videoCache:      videoCache,
+		interact:        interact,
+		producer:        producer,
+		searchSyncTopic: searchSyncTopic,
+		hasFFmpeg:       err == nil,
 	}
 }
 
@@ -129,6 +153,30 @@ func (s *videoService) PublishVideo(ctx context.Context, req dto.PublishReq) (*d
 		return nil, fmt.Errorf("create video record: %w", err)
 	}
 
+	// 6. 写库成功后失效视频静态缓存（新稿通常无旧缓存，防御旁路残留）
+	if s.videoCache != nil {
+		_ = s.videoCache.Del(ctx, video.ID)
+	}
+	// 7. 入热度榜（时间偏置分），否则无人互动时 Feed 看不到新稿
+	if s.interact != nil {
+		if err := s.interact.AddToHotRank(ctx, video.ID, cache.HotRankScore(video.CreatedAt, 0, 0)); err != nil {
+			return nil, fmt.Errorf("add hot rank: %w", err)
+		}
+	}
+
+	// 异步同步 ES：发 Kafka，失败只打日志，不阻断投稿。
+	authorUsername := ""
+	if s.userCache != nil {
+		if authors, getErr := s.userCache.BatchGet(ctx, []uint64{req.AuthorID}); getErr == nil {
+			if a, ok := authors[req.AuthorID]; ok {
+				authorUsername = a.Username
+			}
+		}
+	}
+	publishSearchSync(ctx, s.producer, s.searchSyncTopic, newVideoSearchSync(
+		video.ID, video.AuthorID, video.Title, authorUsername,
+	))
+
 	return &dto.PublishResp{
 		VideoID:  video.ID,
 		PlayURL:  playURL,
@@ -136,115 +184,92 @@ func (s *videoService) PublishVideo(ctx context.Context, req dto.PublishReq) (*d
 	}, nil
 }
 
-// PublishList 返回指定作者的投稿列表。
+// PublishList 返回指定作者的投稿列表，并填充观众的点赞与关注状态。
 func (s *videoService) PublishList(ctx context.Context, authorID, viewerID uint64) ([]dto.VideoItem, error) {
-	_ = viewerID // 后续点赞/关注阶段再使用
-
-	// 1. 查询该作者的全部视频
 	videos, err := s.repo.GetVideosByAuthorID(ctx, authorID)
 	if err != nil {
 		return nil, fmt.Errorf("get videos by author id: %w", err)
 	}
-
-	// 2. 查询作者资料
-	author, err := s.userRepo.GetByID(ctx, authorID)
-	if err != nil {
-		return nil, fmt.Errorf("get user by id: %w", err)
-	}
-
-	// 3. 组装 VideoItem 列表（is_favorite / is_follow 暂默认 false）
-	out := make([]dto.VideoItem, 0, len(videos))
+	ids := make([]uint64, 0, len(videos))
 	for _, v := range videos {
-		out = append(out, toVideoItem(v, author, false, false))
+		ids = append(ids, v.ID)
 	}
-	return out, nil
+	return assembleVideoItems(ctx, s.videoCache, s.userCache, s.interact, s.followRepo, ids, viewerID, false)
 }
 
-// Feed 按时间游标拉取推荐流，并批量填充作者信息。
+// Feed 按热度榜分页拉取推荐流；latestTime 复用为 ZSET offset（0=首页）。
 func (s *videoService) Feed(ctx context.Context, latestTime int64, viewerID uint64) (*dto.FeedResp, error) {
-	_ = viewerID // 后续点赞/关注阶段再使用
-
-	// 1. 确定时间游标；未传则从当前时间开始
-	cursor := time.Now()
-	if latestTime > 0 {
-		cursor = time.UnixMilli(latestTime)
+	offset := latestTime
+	if offset < 0 {
+		offset = 0
 	}
 
-	// 2. 按游标查询一页视频
-	videos, err := s.repo.GetVideosByLastTime(ctx, cursor)
+	videoIDs, err := s.interact.ListHotVideoIDs(ctx, offset, int64(repository.FeedPageSize))
 	if err != nil {
-		return nil, fmt.Errorf("list feed videos: %w", err)
+		return nil, fmt.Errorf("list hot video ids: %w", err)
 	}
 
-	if len(videos) == 0 {
-		return &dto.FeedResp{
-			NextTime:  0,
-			HasMore:   false,
-			VideoList: []dto.VideoItem{},
-		}, nil
-	}
-
-	// 3. 收集去重后的作者 ID，批量查用户，避免 N+1
-	authorIDs := make([]uint64, 0, len(videos))
-	seen := make(map[uint64]struct{}, len(videos))
-	for _, v := range videos {
-		if _, ok := seen[v.AuthorID]; ok {
-			continue
-		}
-		seen[v.AuthorID] = struct{}{}
-		authorIDs = append(authorIDs, v.AuthorID)
-	}
-
-	authors, err := s.userRepo.GetByIDs(ctx, authorIDs)
+	out, err := assembleVideoItems(ctx, s.videoCache, s.userCache, s.interact, s.followRepo, videoIDs, viewerID, false)
 	if err != nil {
-		return nil, fmt.Errorf("list feed authors: %w", err)
-	}
-	authorByID := make(map[uint64]*model.User, len(authors))
-	for _, u := range authors {
-		authorByID[u.ID] = u
+		return nil, err
 	}
 
-	// 4. 组装列表并计算下一页游标（is_favorite / is_follow 暂默认 false）
-	out := make([]dto.VideoItem, 0, len(videos))
-	for _, v := range videos {
-		out = append(out, toVideoItem(v, authorByID[v.AuthorID], false, false))
+	nextTime := int64(0)
+	if len(videoIDs) >= repository.FeedPageSize {
+		nextTime = offset + int64(len(videoIDs))
 	}
-
 	return &dto.FeedResp{
-		NextTime:  out[len(out)-1].CreatedAt,
-		HasMore:   len(out) >= repository.FeedPageSize,
+		NextTime:  nextTime,
+		HasMore:   nextTime > 0,
+		VideoList: out,
+	}, nil
+}
+
+// FollowFeed 关注信息流：关注列表 → 多作者视频按时间倒序 → assemble。
+// latestTime 为上一页最后一条的 created_at 毫秒时间戳（首页传 0）。
+func (s *videoService) FollowFeed(ctx context.Context, latestTime int64, viewerID uint64) (*dto.FeedResp, error) {
+	if viewerID == 0 {
+		return &dto.FeedResp{VideoList: []dto.VideoItem{}}, nil
+	}
+
+	authorIDs, err := s.followRepo.ListFollowingIDs(ctx, viewerID)
+	if err != nil {
+		return nil, fmt.Errorf("list following ids: %w", err)
+	}
+	if len(authorIDs) == 0 {
+		return &dto.FeedResp{VideoList: []dto.VideoItem{}}, nil
+	}
+
+	var before time.Time
+	if latestTime > 0 {
+		before = time.UnixMilli(latestTime)
+	}
+	videos, err := s.repo.ListByAuthorIDs(ctx, authorIDs, before, repository.FeedPageSize)
+	if err != nil {
+		return nil, fmt.Errorf("list videos by authors: %w", err)
+	}
+
+	ids := make([]uint64, 0, len(videos))
+	for _, v := range videos {
+		ids = append(ids, v.ID)
+	}
+	out, err := assembleVideoItems(ctx, s.videoCache, s.userCache, s.interact, s.followRepo, ids, viewerID, true)
+	if err != nil {
+		return nil, err
+	}
+
+	nextTime := int64(0)
+	if len(videos) >= repository.FeedPageSize {
+		nextTime = videos[len(videos)-1].CreatedAt.UnixMilli()
+	}
+	return &dto.FeedResp{
+		NextTime:  nextTime,
+		HasMore:   nextTime > 0,
 		VideoList: out,
 	}, nil
 }
 
 // ======================================== 辅助函数 ========================================
-
-// toVideoItem 将视频与作者资料组装为前端所需的 VideoItem。
-func toVideoItem(v *model.Video, author *model.User, liked, isFollow bool) dto.VideoItem {
-	item := dto.VideoItem{
-		ID:            v.ID,
-		Author:        dto.VideoAuthor{ID: v.AuthorID},
-		PlayURL:       v.PlayURL,
-		CoverURL:      v.CoverURL,
-		Title:         v.Title,
-		FavoriteCount: v.FavoriteCount,
-		CommentCount:  v.CommentCount,
-		IsFavorite:    liked,
-		CreatedAt:     v.CreatedAt.UnixMilli(),
-	}
-	if author != nil {
-		item.Author = dto.VideoAuthor{
-			ID:             author.ID,
-			Username:       author.Username,
-			Avatar:         author.Avatar,
-			FollowCount:    author.FollowCount,
-			FollowerCount:  author.FollowerCount,
-			TotalFavorited: author.TotalFavorited,
-			IsFollow:       isFollow,
-		}
-	}
-	return item
-}
 
 // saveReaderToTemp 将 Reader 内容写入临时文件并返回路径。
 func saveReaderToTemp(r io.Reader, pattern string) (string, error) {

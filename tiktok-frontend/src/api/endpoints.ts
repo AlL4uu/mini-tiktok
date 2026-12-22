@@ -1,4 +1,13 @@
-import type { AuthData, Comment, FeedData, User, Video } from '../types/api'
+import type {
+  AuthData,
+  Comment,
+  FeedData,
+  SearchUsersData,
+  SearchVideosData,
+  UpdateAvatarData,
+  User,
+  Video,
+} from '../types/api'
 import { getToken } from '../lib/storage'
 import { request } from './client'
 import { mockApi, mockSetSession } from './mock'
@@ -42,6 +51,28 @@ export const api = {
     if (useMock) return mockApi.getFeed(latestTime)
     return request<FeedData>('/api/v1/feed', {
       query: { latest_time: latestTime },
+    })
+  },
+
+  /** 关注信息流（强鉴权）；latest_time 为上一页末条 created_at 毫秒 */
+  async getFollowFeed(latestTime?: number): Promise<FeedData> {
+    syncMockSession()
+    if (useMock) return mockApi.getFollowFeed(latestTime)
+    return request<FeedData>('/api/v1/feed/follow', {
+      auth: 'required',
+      query: { latest_time: latestTime },
+    })
+  },
+
+  async updateAvatar(file: File): Promise<UpdateAvatarData> {
+    syncMockSession()
+    if (useMock) return mockApi.updateAvatar(file)
+    const formData = new FormData()
+    formData.append('avatar', file)
+    return request<UpdateAvatarData>('/api/v1/user/avatar', {
+      method: 'POST',
+      auth: 'required',
+      formData,
     })
   },
 
@@ -149,6 +180,32 @@ export const api = {
       query: { user_id: userId },
     })
     return data.user_list
+  },
+
+  async searchUsers(keyword: string, page = 1, size = 10): Promise<SearchUsersData> {
+    syncMockSession()
+    if (useMock) return mockApi.searchUsers(keyword, page, size)
+    return request<SearchUsersData>('/api/v1/search/user', {
+      auth: 'optional',
+      query: { keyword, page, size },
+    })
+  },
+
+  async searchVideos(keyword: string, page = 1, size = 10): Promise<SearchVideosData> {
+    syncMockSession()
+    if (useMock) return mockApi.searchVideos(keyword, page, size)
+    return request<SearchVideosData>('/api/v1/search/video', {
+      auth: 'optional',
+      query: { keyword, page, size },
+    })
+  },
+
+  /** 搜索落地页热度榜：复用 /api/v1/feed */
+  async hotRank(limit = 10): Promise<Video[]> {
+    syncMockSession()
+    if (useMock) return mockApi.hotRank(limit)
+    const data = await this.getFeed(0)
+    return data.video_list.slice(0, limit)
   },
 }
 

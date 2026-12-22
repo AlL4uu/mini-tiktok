@@ -2,13 +2,21 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"time"
+
+	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
-	"mini-tiktok/internal/model"
+	kafkapkg "mini-tiktok/internal/pkg/kafka"
 	"mini-tiktok/internal/repository"
+
+	"github.com/google/uuid"
 )
 
+// ErrVideoNotFound 目标视频不存在（点赞/评论共用）。
 var ErrVideoNotFound = errors.New("video not found")
 
 type FavoriteService interface {
@@ -17,106 +25,129 @@ type FavoriteService interface {
 	FavoriteList(ctx context.Context, targetUserID, viewerID uint64) ([]dto.VideoItem, error)
 }
 
-// favoriteService 点赞业务服务（点赞/取消/喜欢列表）。
+// favoriteService 点赞写走 Redis+Kafka；喜欢列表仍用 MySQL JOIN 拉视频，互动态读 Redis。
 type favoriteService struct {
-	favRepo   repository.FavoriteRepository
-	videoRepo repository.VideoRepository
-	userRepo  repository.UserRepository
+	favRepo    repository.FavoriteRepository
+	followRepo repository.RelationRepository
+	userCache  *cache.UserCache
+	videoCache *cache.VideoCache
+	interact   *cache.InteractionCache
+	producer   *kafkapkg.Producer
+	topic      string
 }
 
 func NewFavoriteService(
 	favRepo repository.FavoriteRepository,
-	videoRepo repository.VideoRepository,
-	userRepo repository.UserRepository,
+	followRepo repository.RelationRepository,
+	userCache *cache.UserCache,
+	videoCache *cache.VideoCache,
+	interact *cache.InteractionCache,
+	producer *kafkapkg.Producer,
+	topic string,
 ) FavoriteService {
 	return &favoriteService{
-		favRepo:   favRepo,
-		videoRepo: videoRepo,
-		userRepo:  userRepo,
+		favRepo:    favRepo,
+		followRepo: followRepo,
+		userCache:  userCache,
+		videoCache: videoCache,
+		interact:   interact,
+		producer:   producer,
+		topic:      topic,
 	}
 }
 
-// FavoriteAction 对指定视频执行点赞或取消点赞。
+// FavoriteAction 点赞/取消：Redis 原子改状态，仅真实变更时异步投递 Kafka。
 func (s *favoriteService) FavoriteAction(ctx context.Context, userID uint64, req *dto.FavoriteReq) error {
-	// 1. 校验请求参数
 	if userID == 0 || req == nil || req.VideoID == 0 {
 		return fmt.Errorf("invalid favorite request")
 	}
-
-	// 2. 确认视频存在并取得作者 ID（计数联动需要）
-	video, err := s.videoRepo.GetVideoByID(ctx, req.VideoID)
-	if err != nil {
-		if errors.Is(err, repository.ErrVideoNotFound) {
-			return ErrVideoNotFound
-		}
-		return fmt.Errorf("get video: %w", err)
+	if req.ActionType != dto.FavoriteActionLike && req.ActionType != dto.FavoriteActionUnlike {
+		return fmt.Errorf("invalid action_type: %d", req.ActionType)
 	}
 
-	// 3. 按 action_type 分发点赞 / 取消点赞
-	switch req.ActionType {
-	case dto.FavoriteActionLike:
-		if err := s.favRepo.Like(ctx, userID, req.VideoID, video.AuthorID); err != nil {
-			return fmt.Errorf("like: %w", err)
-		}
-	case dto.FavoriteActionUnlike:
-		if err := s.favRepo.Unlike(ctx, userID, req.VideoID, video.AuthorID); err != nil {
-			return fmt.Errorf("unlike: %w", err)
-		}
-	default:
-		return fmt.Errorf("invalid action_type: %d", req.ActionType)
+	// 1. 旁路缓存确认视频存在并取作者 ID
+	videos, err := s.videoCache.BatchGet(ctx, []uint64{req.VideoID})
+	if err != nil {
+		return fmt.Errorf("get video: %w", err)
+	}
+	video, ok := videos[req.VideoID]
+	if !ok {
+		return ErrVideoNotFound
+	}
+
+	// 2. 先写 Redis（Lua 幂等）；无变更则跳过投递
+	changed, err := s.interact.LikeOrUnlike(ctx, userID, req.VideoID, req.ActionType)
+	if err != nil {
+		return fmt.Errorf("redis like: %w", err)
+	}
+	if !changed {
+		return nil
+	}
+
+	// 3. 写路径同步热度
+	hotDelta := cache.HotRankLikeDelta
+	if req.ActionType == dto.FavoriteActionUnlike {
+		hotDelta = -cache.HotRankLikeDelta
+	}
+	if err := s.interact.IncrHotRank(ctx, req.VideoID, hotDelta); err != nil {
+		s.undoFavoriteWrite(ctx, userID, req.VideoID, req.ActionType, 0)
+		return fmt.Errorf("incr hot rank: %w", err)
+	}
+
+	// 4. 组装互动事件（EventID 供消费者幂等）
+	eventType := dto.EventTypeLike
+	if req.ActionType == dto.FavoriteActionUnlike {
+		eventType = dto.EventTypeUnlike
+	}
+	event := dto.InteractionEvent{
+		EventID:   uuid.NewString(),
+		EventType: eventType,
+		UserID:    userID,
+		VideoID:   req.VideoID,
+		AuthorID:  video.AuthorID,
+		Timestamp: time.Now().UnixMilli(),
+	}
+	payload, err := json.Marshal(event)
+	if err != nil {
+		s.undoFavoriteWrite(ctx, userID, req.VideoID, req.ActionType, hotDelta)
+		return fmt.Errorf("marshal interaction event: %w", err)
+	}
+
+	// 5. 以 videoID 为 Key 发 Kafka，保证同视频事件分区有序
+	key := []byte(strconv.FormatUint(req.VideoID, 10))
+	if err := s.producer.Publish(ctx, s.topic, key, payload); err != nil {
+		s.undoFavoriteWrite(ctx, userID, req.VideoID, req.ActionType, hotDelta)
+		return fmt.Errorf("publish interaction: %w", err)
 	}
 	return nil
 }
 
-// FavoriteList 返回目标用户喜欢的视频列表，并填充观众的点赞状态。
+// undoFavoriteWrite 回滚点赞态；hotDelta≠0 时一并回滚热度。
+func (s *favoriteService) undoFavoriteWrite(ctx context.Context, userID, videoID uint64, actionType int8, hotDelta float64) {
+	undo := dto.FavoriteActionUnlike
+	if actionType == dto.FavoriteActionUnlike {
+		undo = dto.FavoriteActionLike
+	}
+	_, _ = s.interact.LikeOrUnlike(ctx, userID, videoID, undo)
+	if hotDelta != 0 {
+		_ = s.interact.IncrHotRank(ctx, videoID, -hotDelta)
+	}
+}
+
+// FavoriteList 返回目标用户喜欢的视频列表，并填充观众点赞/关注与实时计数。
 func (s *favoriteService) FavoriteList(ctx context.Context, targetUserID, viewerID uint64) ([]dto.VideoItem, error) {
-	// 1. 校验目标用户 ID
 	if targetUserID == 0 {
 		return nil, fmt.Errorf("invalid user_id")
 	}
 
-	// 2. 查询该用户点赞过的视频
 	videos, err := s.favRepo.GetListLikedVideos(ctx, targetUserID)
 	if err != nil {
 		return nil, fmt.Errorf("list liked videos: %w", err)
 	}
-	if len(videos) == 0 {
-		return []dto.VideoItem{}, nil
-	}
-
-	// 3. 收集视频 ID，并去重收集作者 ID，供后续批量查询
-	authorIDs := make([]uint64, 0, len(videos))
-	videoIDs := make([]uint64, 0, len(videos))
-	seen := make(map[uint64]struct{}, len(videos))
+	ids := make([]uint64, 0, len(videos))
 	for _, v := range videos {
-		videoIDs = append(videoIDs, v.ID)
-		if _, ok := seen[v.AuthorID]; ok {
-			continue
-		}
-		seen[v.AuthorID] = struct{}{}
-		authorIDs = append(authorIDs, v.AuthorID)
+		ids = append(ids, v.ID)
 	}
 
-	// 4. 批量查作者资料
-	authors, err := s.userRepo.GetByIDs(ctx, authorIDs)
-	if err != nil {
-		return nil, fmt.Errorf("list authors: %w", err)
-	}
-	authorByID := make(map[uint64]*model.User, len(authors))
-	for _, u := range authors {
-		authorByID[u.ID] = u
-	}
-
-	// 5. 批量查询观众对这些视频的点赞状态
-	likedMap, err := s.favRepo.GetLikedVideoIDs(ctx, viewerID, videoIDs)
-	if err != nil {
-		return nil, fmt.Errorf("list viewer likes: %w", err)
-	}
-
-	// 6. 组装 VideoItem 列表（is_follow 暂默认 false，关注模块未接入）
-	out := make([]dto.VideoItem, 0, len(videos))
-	for _, v := range videos {
-		out = append(out, toVideoItem(v, authorByID[v.AuthorID], likedMap[v.ID], false))
-	}
-	return out, nil
+	return assembleVideoItems(ctx, s.videoCache, s.userCache, s.interact, s.followRepo, ids, viewerID, false)
 }

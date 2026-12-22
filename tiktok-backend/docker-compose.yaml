@@ -20,5 +20,107 @@ services:
       retries: 20
       start_period: 15s
 
+  redis:
+    image: redis:7-alpine
+    container_name: tiktok_redis
+    restart: always
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+
+  minio:
+    # 官方 minio/minio、quay.io/minio/minio 已不可公开拉取
+    image: cgr.dev/chainguard/minio:latest
+    container_name: tiktok_minio
+    restart: always
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: abcd1234
+    ports:
+      - "9000:9000" # API
+      - "9001:9001" # Console
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+
+  # 自动创建 public 桶，保证前端可直接通过 URL 播放视频和加载封面
+  minio-init:
+    image: cgr.dev/chainguard/minio-client:latest-dev
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      sleep 3;
+      /usr/bin/mc alias set myminio http://minio:9000 admin abcd1234;
+      /usr/bin/mc mb --ignore-existing myminio/tiktok-mvp;
+      /usr/bin/mc anonymous set download myminio/tiktok-mvp;
+      exit 0;
+      "
+
+  # KRaft 单节点；容器内连 kafka:29092，宿主机连 localhost:9094
+  kafka:
+    image: apache/kafka:3.9.1
+    container_name: tiktok_kafka
+    hostname: kafka
+    restart: always
+    ports:
+      - "9094:9094"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:29092,PLAINTEXT_HOST://:9094,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9094
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9094 --list >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+
+  # 单节点开发用；关闭 xpack 安全，HTTP 9200 即可访问
+  # 走 Docker Hub 官方镜像；IK 由 deploy/elasticsearch/entrypoint.sh 首次启动时装入
+  elasticsearch:
+    image: elasticsearch:8.15.3
+    container_name: tiktok_es
+    restart: always
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.security.http.ssl.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - TZ=Asia/Shanghai
+    ports:
+      - "9200:9200"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+      - es_plugins:/usr/share/elasticsearch/plugins
+      - ./deploy/elasticsearch/entrypoint.sh:/usr/local/bin/ik-entrypoint.sh:ro
+    entrypoint: ["/bin/bash", "/usr/local/bin/ik-entrypoint.sh"]
+    command: ["eswrapper"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200 >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+
 volumes:
   mysql_data:
+  redis_data:
+  es_data:
+  es_plugins:
+  minio_data:

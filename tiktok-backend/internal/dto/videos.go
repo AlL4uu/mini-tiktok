@@ -45,7 +45,8 @@ type VideoItem struct {
 	CreatedAt     int64       `json:"created_at"` // 毫秒时间戳
 }
 
-// FeedResp 视频 Feed 分页返回体。
+// FeedResp 热度 Feed 分页返回体。
+// NextTime 为下一页 ZSET offset（无更多时为 0）；请求侧仍用 query latest_time 传入。
 type FeedResp struct {
 	NextTime  int64       `json:"next_time"`
 	HasMore   bool        `json:"has_more"`

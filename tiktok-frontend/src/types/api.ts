@@ -50,3 +50,17 @@ export type FeedData = {
   next_time: number
   video_list: Video[]
 }
+
+export type SearchUsersData = {
+  user_list: User[]
+  has_more: boolean
+}
+
+export type SearchVideosData = {
+  video_list: Video[]
+  has_more: boolean
+}
+
+export type UpdateAvatarData = {
+  avatar_url: string
+}

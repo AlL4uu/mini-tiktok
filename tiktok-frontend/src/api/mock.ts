@@ -1,4 +1,13 @@
-import type { AuthData, Comment, FeedData, User, Video } from '../types/api'
+import type {
+  AuthData,
+  Comment,
+  FeedData,
+  SearchUsersData,
+  SearchVideosData,
+  UpdateAvatarData,
+  User,
+  Video,
+} from '../types/api'
 import { ApiError } from './client'
 
 const SAMPLE_COVER = '/feed-cover.jpg'
@@ -174,6 +183,44 @@ export const mockApi = {
     return { next_time, video_list: list }
   },
 
+  async getFollowFeed(latestTime?: number): Promise<FeedData> {
+    await delay()
+    const userId = requireUser()
+    const following = new Set(
+      [...db.follows]
+        .filter((k) => k.startsWith(`${userId}:`))
+        .map((k) => Number(k.split(':')[1])),
+    )
+    const cursor = latestTime && latestTime > 0 ? latestTime : Number.MAX_SAFE_INTEGER
+    const list = db.videos
+      .filter((v) => following.has(v.author.id) && v.created_at < cursor)
+      .sort((a, b) => b.created_at - a.created_at)
+      .slice(0, 10)
+      .map((v) => withVideoFlags(v, currentUserId))
+    const next_time = list.length === 10 ? list[list.length - 1].created_at : 0
+    return { next_time, video_list: list }
+  },
+
+  async updateAvatar(file: File): Promise<UpdateAvatarData> {
+    await delay(280)
+    const userId = requireUser()
+    const okType =
+      file.type === 'image/jpeg' ||
+      file.type === 'image/jpg' ||
+      file.type === 'image/png' ||
+      /\.(jpe?g|png)$/i.test(file.name)
+    if (!okType || file.size <= 0 || file.size > 2 * 1024 * 1024) {
+      throw new ApiError(40001, '头像须为 JPG/PNG 且不超过 2MB')
+    }
+    const avatar = URL.createObjectURL(file)
+    const user = findUser(userId)
+    user.avatar = avatar
+    for (const v of db.videos) {
+      if (v.author.id === userId) v.author.avatar = avatar
+    }
+    return { avatar_url: avatar }
+  },
+
   async publish(video: File, title: string): Promise<{ video_id: number; play_url: string; cover_url: string }> {
     await delay(400)
     const userId = requireUser()
@@ -319,5 +366,55 @@ export const mockApi = {
       .filter((k) => k.endsWith(`:${userId}`))
       .map((k) => Number(k.split(':')[0]))
     return { user_list: ids.map((id) => withViewerFlags(findUser(id), currentUserId)) }
+  },
+
+  async searchUsers(keyword: string, page = 1, size = 10): Promise<SearchUsersData> {
+    await delay(220)
+    const q = keyword.trim().toLowerCase()
+    if (!q) return { user_list: [], has_more: false }
+    const all = db.users
+      .filter((u) => u.username.toLowerCase().includes(q))
+      .map((u) => withViewerFlags(u, currentUserId))
+    const start = Math.max(0, (page - 1) * size)
+    const user_list = all.slice(start, start + size)
+    return { user_list, has_more: start + user_list.length < all.length }
+  },
+
+  async searchVideos(keyword: string, page = 1, size = 10): Promise<SearchVideosData> {
+    await delay(220)
+    const q = keyword.trim().toLowerCase()
+    if (!q) return { video_list: [], has_more: false }
+    const all = db.videos
+      .filter(
+        (v) =>
+          v.title.toLowerCase().includes(q) ||
+          v.author.username.toLowerCase().includes(q),
+      )
+      .sort((a, b) => b.favorite_count - a.favorite_count)
+      .map((v) => {
+        const item = withVideoFlags(v, currentUserId)
+        const idx = item.title.toLowerCase().indexOf(q)
+        if (idx >= 0) {
+          const end = idx + q.length
+          item.title =
+            item.title.slice(0, idx) +
+            '<em>' +
+            item.title.slice(idx, end) +
+            '</em>' +
+            item.title.slice(end)
+        }
+        return item
+      })
+    const start = Math.max(0, (page - 1) * size)
+    const video_list = all.slice(start, start + size)
+    return { video_list, has_more: start + video_list.length < all.length }
+  },
+
+  async hotRank(limit = 10): Promise<Video[]> {
+    await delay(160)
+    return [...db.videos]
+      .sort((a, b) => b.favorite_count - a.favorite_count || b.created_at - a.created_at)
+      .slice(0, limit)
+      .map((v) => withVideoFlags(v, currentUserId))
   },
 }

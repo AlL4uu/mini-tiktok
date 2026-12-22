@@ -14,7 +14,9 @@ type FavoriteRepository interface {
 	Unlike(ctx context.Context, userID, videoID, authorID uint64) error
 	// GetLikedVideoIDs 返回 userID 在 videoIDs 中已点赞的集合；游客或空列表不查库
 	GetLikedVideoIDs(ctx context.Context, userID uint64, videoIDs []uint64) (map[uint64]bool, error)
-	// ListLikedVideos 某用户喜欢的视频，按点赞时间倒序（JOIN，调用方无需再重排）
+	// ListLikedUserIDsByVideoID 某视频全部点赞用户（冷启动预热 Set 用）
+	ListLikedUserIDsByVideoID(ctx context.Context, videoID uint64) ([]uint64, error)
+	// GetListLikedVideos 某用户喜欢的视频，按点赞时间倒序（JOIN，调用方无需再重排）
 	GetListLikedVideos(ctx context.Context, userID uint64) ([]*model.Video, error)
 }
 
@@ -51,6 +53,19 @@ func (r *favoriteRepository) GetLikedVideoIDs(ctx context.Context, userID uint64
 		out[id] = true
 	}
 	return out, nil
+}
+
+// ListLikedUserIDsByVideoID 查出某视频全部点赞用户，供 Redis likes Set 冷启动预热。
+func (r *favoriteRepository) ListLikedUserIDsByVideoID(ctx context.Context, videoID uint64) ([]uint64, error) {
+	if videoID == 0 {
+		return nil, nil
+	}
+	// 按 video_id 抽出所有 user_id
+	var userIDs []uint64
+	err := r.db.WithContext(ctx).Model(&model.Like{}).
+		Where("video_id = ?", videoID).
+		Pluck("user_id", &userIDs).Error
+	return userIDs, err
 }
 
 // GetListLikedVideos 返回某用户喜欢的视频，按点赞时间倒序。
