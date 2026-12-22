@@ -15,10 +15,12 @@ import (
 	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/middleware"
 	"mini-tiktok/internal/pkg/database"
+	espkg "mini-tiktok/internal/pkg/elasticsearch"
 	kafkapkg "mini-tiktok/internal/pkg/kafka"
 	redispkg "mini-tiktok/internal/pkg/redis"
 	"mini-tiktok/internal/pkg/storage"
 	"mini-tiktok/internal/repository"
+	"mini-tiktok/internal/search"
 	"mini-tiktok/internal/service"
 	"mini-tiktok/internal/web"
 	"mini-tiktok/internal/worker"
@@ -31,14 +33,15 @@ import (
 // App 进程内组装好的运行时：HTTP + Kafka worker + 需关闭的依赖。
 // App 存的是生命周期所有者。
 type App struct {
-	srv      *http.Server
-	db       *gorm.DB
-	rdb      *redis.Client
-	producer *kafkapkg.Producer
-	worker   *worker.InteractionConsumer
+	srv              *http.Server
+	db               *gorm.DB
+	rdb              *redis.Client
+	producer         *kafkapkg.Producer
+	worker           *worker.InteractionConsumer
+	searchSyncWorker *worker.SearchSyncConsumer
 }
 
-// Run 组装依赖、启动 HTTP 与互动消费者，阻塞至收到 SIGINT/SIGTERM 后优雅退出。
+// Run 组装依赖、启动 HTTP 与消费者，阻塞至收到 SIGINT/SIGTERM 后优雅退出。
 func Run() error {
 	bootCtx := context.Background()
 	cfg := config.Conf
@@ -64,11 +67,20 @@ func Run() error {
 		return fmt.Errorf("init object storage: %w", err)
 	}
 
+	esClient, err := espkg.Init(bootCtx, cfg.Elasticsearch)
+	if err != nil {
+		_ = database.Close(db)
+		_ = redispkg.Close(rdb)
+		_ = producer.Close()
+		return fmt.Errorf("init elasticsearch: %w", err)
+	}
+
 	userRepo := repository.NewUserRepository(db)
 	videoRepo := repository.NewVideoRepository(db)
 	favRepo := repository.NewFavoriteRepository(db)
 	followRepo := repository.NewRelationRepository(db)
 	commentRepo := repository.NewCommentRepository(db)
+	searchIdx := search.NewIndexer(esClient)
 
 	// 1. 静态资料旁路缓存 + 互动主存储 + 登录会话
 	authSession := cache.NewAuthSession(rdb)
@@ -79,14 +91,30 @@ func Run() error {
 		videoRepo.GetVideoByID,
 	))
 
+	// ES：建索引；用户索引为空时从 MySQL 灌存量（只冷启动一次）
+	if err := search.Bootstrap(bootCtx, searchIdx, userRepo, videoRepo); err != nil {
+		_ = database.Close(db)
+		_ = redispkg.Close(rdb)
+		_ = producer.Close()
+		return fmt.Errorf("bootstrap elasticsearch: %w", err)
+	}
+
 	topic := cfg.Kafka.InteractionTopic
+	searchSyncTopic := cfg.Kafka.SearchSyncTopic
 
 	// 2. 装配业务 Service / Handler / 路由
-	userSvc := service.NewUserService(userRepo, followRepo, userCache, authSession, store, cfg.JWT.Secret, cfg.JWT.TTL)
-	videoSvc := service.NewVideoService(store, videoRepo, favRepo, followRepo, userCache, videoCache, interact)
+	userSvc := service.NewUserService(
+		userRepo, followRepo, userCache, authSession, store,
+		producer, searchSyncTopic, cfg.JWT.Secret, cfg.JWT.TTL,
+	)
+	videoSvc := service.NewVideoService(
+		store, videoRepo, favRepo, followRepo, userCache, videoCache, interact,
+		producer, searchSyncTopic,
+	)
 	favSvc := service.NewFavoriteService(favRepo, followRepo, userCache, videoCache, interact, producer, topic)
 	followSvc := service.NewRelationService(followRepo, userRepo, userCache)
 	commentSvc := service.NewCommentService(commentRepo, userCache, videoCache, interact, producer, topic)
+	searchSvc := service.NewSearchService(searchIdx, userCache, videoCache, interact, followRepo)
 
 	r := gin.Default()
 	r.GET("/health", func(ctx *gin.Context) {
@@ -101,23 +129,33 @@ func Run() error {
 		web.NewFavoriteHandler(favSvc),
 		web.NewRelationHandler(followSvc),
 		web.NewCommentHandler(commentSvc),
+		web.NewSearchHandler(searchSvc),
 	)
 
-	// 3. 启动互动 Kafka 消费者（独立 goroutine，随 workerCancel 退出）
+	// 3. 启动 Kafka 消费者（独立 goroutine，随 workerCancel 退出）
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	kafkaReader := kafkapkg.NewConsumer(cfg.Kafka.Brokers, topic, cfg.Kafka.GroupID)
 	interactionWorker := worker.NewInteractionConsumer(kafkaReader, favRepo, interact)
 	go interactionWorker.Run(workerCtx)
+
+	searchSyncReader := kafkapkg.NewConsumer(
+		cfg.Kafka.Brokers,
+		searchSyncTopic,
+		cfg.Kafka.SearchSyncGroupID,
+	)
+	searchSyncWorker := worker.NewSearchSyncConsumer(searchSyncReader, searchIdx, interact)
+	go searchSyncWorker.Run(workerCtx)
 
 	a := &App{
 		srv: &http.Server{
 			Addr:    ":" + cfg.Server.Port,
 			Handler: r,
 		},
-		db:       db,
-		rdb:      rdb,
-		producer: producer,
-		worker:   interactionWorker,
+		db:               db,
+		rdb:              rdb,
+		producer:         producer,
+		worker:           interactionWorker,
+		searchSyncWorker: searchSyncWorker,
 	}
 
 	go func() {
@@ -146,6 +184,9 @@ func (a *App) shutdown() error {
 	}
 	if err := a.worker.Close(); err != nil {
 		log.Printf("interaction consumer close: %v", err)
+	}
+	if err := a.searchSyncWorker.Close(); err != nil {
+		log.Printf("search sync consumer close: %v", err)
 	}
 	if err := a.producer.Close(); err != nil {
 		log.Printf("kafka producer close: %v", err)

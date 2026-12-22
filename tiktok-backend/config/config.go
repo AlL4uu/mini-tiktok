@@ -13,12 +13,13 @@ import (
 var Conf Config
 
 type Config struct {
-	Server ServerConfig `mapstructure:"server" validate:"required"`
-	JWT    JWTConfig    `mapstructure:"jwt"    validate:"required"`
-	Mysql  MysqlConfig  `mapstructure:"mysql"  validate:"required"`
-	Redis  RedisConfig  `mapstructure:"redis"  validate:"required"`
-	Kafka  KafkaConfig  `mapstructure:"kafka"  validate:"required"`
-	Minio  MinioConfig  `mapstructure:"minio"  validate:"required"`
+	Server        ServerConfig        `mapstructure:"server"        validate:"required"`
+	JWT           JWTConfig           `mapstructure:"jwt"           validate:"required"`
+	Mysql         MysqlConfig         `mapstructure:"mysql"         validate:"required"`
+	Redis         RedisConfig         `mapstructure:"redis"         validate:"required"`
+	Kafka         KafkaConfig         `mapstructure:"kafka"         validate:"required"`
+	Minio         MinioConfig         `mapstructure:"minio"         validate:"required"`
+	Elasticsearch ElasticsearchConfig `mapstructure:"elasticsearch" validate:"required"`
 }
 
 type ServerConfig struct {
@@ -45,9 +46,16 @@ type RedisConfig struct {
 }
 
 type KafkaConfig struct {
-	Brokers          []string `mapstructure:"brokers"           validate:"required,min=1,dive,required"`
-	GroupID          string   `mapstructure:"group_id"          validate:"required"`
-	InteractionTopic string   `mapstructure:"interaction_topic" validate:"required"`
+	Brokers           []string `mapstructure:"brokers"              validate:"required,min=1,dive,required"`
+	GroupID           string   `mapstructure:"group_id"             validate:"required"`
+	InteractionTopic  string   `mapstructure:"interaction_topic"    validate:"required"`
+	SearchSyncTopic   string   `mapstructure:"search_sync_topic"    validate:"required"`
+	SearchSyncGroupID string   `mapstructure:"search_sync_group_id" validate:"required"`
+}
+
+// ElasticsearchConfig 搜索引擎；Addresses 形如 http://localhost:9200
+type ElasticsearchConfig struct {
+	Addresses []string `mapstructure:"addresses" validate:"required,min=1,dive,required"`
 }
 
 type MinioConfig struct {
@@ -126,6 +134,10 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("kafka.brokers", []string{"localhost:9094"})
 	v.SetDefault("kafka.group_id", "tiktok-interaction")
 	v.SetDefault("kafka.interaction_topic", "tiktok.interaction")
+	v.SetDefault("kafka.search_sync_topic", "tiktok.search.sync")
+	v.SetDefault("kafka.search_sync_group_id", "tiktok-search-sync")
+
+	v.SetDefault("elasticsearch.addresses", []string{"http://localhost:9200"})
 
 	v.SetDefault("minio.endpoint", "localhost:9000")
 	v.SetDefault("minio.public_endpoint", "")

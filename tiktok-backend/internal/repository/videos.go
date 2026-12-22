@@ -21,6 +21,7 @@ type VideoRepository interface {
 	GetVideosByAuthorID(ctx context.Context, authorID uint64) ([]*model.Video, error)
 	// ListByAuthorIDs 关注流：多作者按 created_at 倒序；before 为零值表示首页，否则取更早一页。
 	ListByAuthorIDs(ctx context.Context, authorIDs []uint64, before time.Time, limit int) ([]*model.Video, error)
+	ListAfterID(ctx context.Context, afterID uint64, limit int) ([]*model.Video, error)
 }
 
 // videoRepository 视频表访问。
@@ -90,5 +91,19 @@ func (r *videoRepository) ListByAuthorIDs(ctx context.Context, authorIDs []uint6
 	}
 	var videos []*model.Video
 	err := q.Order("created_at DESC").Limit(limit).Find(&videos).Error
+	return videos, err
+}
+
+// ListAfterID 按主键游标分页列出视频（ES 冷启动灌库用）。
+func (r *videoRepository) ListAfterID(ctx context.Context, afterID uint64, limit int) ([]*model.Video, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	var videos []*model.Video
+	err := r.db.WithContext(ctx).
+		Where("id > ?", afterID).
+		Order("id ASC").
+		Limit(limit).
+		Find(&videos).Error
 	return videos, err
 }

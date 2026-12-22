@@ -87,7 +87,40 @@ services:
       retries: 10
       start_period: 30s
 
+  # 单节点开发用；关闭 xpack 安全，HTTP 9200 即可访问
+  # 走 Docker Hub 官方镜像；IK 由 deploy/elasticsearch/entrypoint.sh 首次启动时装入
+  elasticsearch:
+    image: elasticsearch:8.15.3
+    container_name: tiktok_es
+    restart: always
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.security.http.ssl.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - TZ=Asia/Shanghai
+    ports:
+      - "9200:9200"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+      - es_plugins:/usr/share/elasticsearch/plugins
+      - ./deploy/elasticsearch/entrypoint.sh:/usr/local/bin/ik-entrypoint.sh:ro
+    entrypoint: ["/bin/bash", "/usr/local/bin/ik-entrypoint.sh"]
+    command: ["eswrapper"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9200 >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 60s
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
+
 volumes:
   mysql_data:
   redis_data:
+  es_data:
+  es_plugins:
   minio_data:

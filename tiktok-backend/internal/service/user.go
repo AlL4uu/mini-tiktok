@@ -12,6 +12,7 @@ import (
 	"mini-tiktok/internal/dto"
 	"mini-tiktok/internal/model"
 	"mini-tiktok/internal/pkg/jwt"
+	kafkapkg "mini-tiktok/internal/pkg/kafka"
 	"mini-tiktok/internal/pkg/storage"
 	"mini-tiktok/internal/repository"
 
@@ -47,13 +48,15 @@ type UserService interface {
 
 // userService 用户业务服务（注册/登录/资料）。
 type userService struct {
-	repo       repository.UserRepository
-	followRepo repository.RelationRepository
-	userCache  *cache.UserCache
-	sessions   *cache.AuthSession
-	store      storage.ObjectStorage
-	jwtSecret  string
-	tokenTTL   time.Duration
+	repo            repository.UserRepository
+	followRepo      repository.RelationRepository
+	userCache       *cache.UserCache
+	sessions        *cache.AuthSession
+	store           storage.ObjectStorage
+	producer        *kafkapkg.Producer
+	searchSyncTopic string
+	jwtSecret       string
+	tokenTTL        time.Duration
 }
 
 func NewUserService(
@@ -62,17 +65,21 @@ func NewUserService(
 	userCache *cache.UserCache,
 	sessions *cache.AuthSession,
 	store storage.ObjectStorage,
+	producer *kafkapkg.Producer,
+	searchSyncTopic string,
 	jwtSecret string,
 	tokenTTL time.Duration,
 ) UserService {
 	return &userService{
-		repo:       repo,
-		followRepo: followRepo,
-		userCache:  userCache,
-		sessions:   sessions,
-		store:      store,
-		jwtSecret:  jwtSecret,
-		tokenTTL:   tokenTTL,
+		repo:            repo,
+		followRepo:      followRepo,
+		userCache:       userCache,
+		sessions:        sessions,
+		store:           store,
+		producer:        producer,
+		searchSyncTopic: searchSyncTopic,
+		jwtSecret:       jwtSecret,
+		tokenTTL:        tokenTTL,
 	}
 }
 
@@ -112,6 +119,9 @@ func (s *userService) RegisterUser(ctx context.Context, req *dto.RegisterReq) (*
 		}
 		return nil, fmt.Errorf("create user error: %w", err)
 	}
+
+	// 异步同步 ES：发 Kafka，失败只打日志，不阻断注册。
+	publishSearchSync(ctx, s.producer, s.searchSyncTopic, newUserSearchSync(user.ID, user.Username, user.Avatar))
 
 	// 6. 注册成功后直接签发 Token，免去再次登录
 	if s.userCache != nil {
@@ -244,7 +254,8 @@ func (s *userService) UpdateAvatar(ctx context.Context, userID uint64, req *dto.
 		return nil, ErrInvalidAvatar
 	}
 
-	if _, err := s.repo.GetByID(ctx, userID); err != nil {
+	user, err := s.repo.GetByID(ctx, userID)
+	if err != nil {
 		if errors.Is(err, repository.ErrUserNotFound) {
 			return nil, ErrUserNotFound
 		}
@@ -276,6 +287,8 @@ func (s *userService) UpdateAvatar(ctx context.Context, userID uint64, req *dto.
 	if s.userCache != nil {
 		_ = s.userCache.Delete(ctx, userID)
 	}
+
+	publishSearchSync(ctx, s.producer, s.searchSyncTopic, newUserSearchSync(user.ID, user.Username, out.URL))
 
 	return &dto.UpdateAvatarResp{AvatarURL: out.URL}, nil
 }

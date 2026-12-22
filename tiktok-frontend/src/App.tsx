@@ -7,10 +7,11 @@ import { LoginPage } from './pages/LoginPage'
 import { ProfilePage } from './pages/ProfilePage'
 import { PublishPage } from './pages/PublishPage'
 import { RelationPage } from './pages/RelationPage'
+import { SearchPage } from './pages/SearchPage'
 
 function Shell() {
   const location = useLocation()
-  const hideNav = location.pathname === '/login'
+  const hideNav = location.pathname === '/login' || location.pathname === '/search'
 
   return (
     <div className="app-frame">
@@ -18,6 +19,7 @@ function Shell() {
         <main className="app-main">
           <Routes>
             <Route path="/" element={<FeedPage />} />
+            <Route path="/search" element={<SearchPage />} />
             <Route path="/login" element={<LoginPage />} />
             <Route path="/publish" element={<PublishPage />} />
             <Route path="/me" element={<ProfilePage />} />
