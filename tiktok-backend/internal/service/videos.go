@@ -157,9 +157,9 @@ func (s *videoService) PublishVideo(ctx context.Context, req dto.PublishReq) (*d
 	if s.videoCache != nil {
 		_ = s.videoCache.Del(ctx, video.ID)
 	}
-	// 7. 入热度榜（score=0），否则无人互动时 Feed 看不到新稿
+	// 7. 入热度榜（时间偏置分），否则无人互动时 Feed 看不到新稿
 	if s.interact != nil {
-		if err := s.interact.AddToHotRank(ctx, video.ID); err != nil {
+		if err := s.interact.AddToHotRank(ctx, video.ID, cache.HotRankScore(video.CreatedAt, 0, 0)); err != nil {
 			return nil, fmt.Errorf("add hot rank: %w", err)
 		}
 	}

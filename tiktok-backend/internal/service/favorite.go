@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
+	"time"
+
 	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
 	kafkapkg "mini-tiktok/internal/pkg/kafka"
 	"mini-tiktok/internal/repository"
-	"strconv"
-	"time"
 
 	"github.com/google/uuid"
 )
@@ -83,7 +84,17 @@ func (s *favoriteService) FavoriteAction(ctx context.Context, userID uint64, req
 		return nil
 	}
 
-	// 3. 组装互动事件（EventID 供消费者幂等）
+	// 3. 写路径同步热度
+	hotDelta := cache.HotRankLikeDelta
+	if req.ActionType == dto.FavoriteActionUnlike {
+		hotDelta = -cache.HotRankLikeDelta
+	}
+	if err := s.interact.IncrHotRank(ctx, req.VideoID, hotDelta); err != nil {
+		s.undoFavoriteWrite(ctx, userID, req.VideoID, req.ActionType, 0)
+		return fmt.Errorf("incr hot rank: %w", err)
+	}
+
+	// 4. 组装互动事件（EventID 供消费者幂等）
 	eventType := dto.EventTypeLike
 	if req.ActionType == dto.FavoriteActionUnlike {
 		eventType = dto.EventTypeUnlike
@@ -98,15 +109,29 @@ func (s *favoriteService) FavoriteAction(ctx context.Context, userID uint64, req
 	}
 	payload, err := json.Marshal(event)
 	if err != nil {
+		s.undoFavoriteWrite(ctx, userID, req.VideoID, req.ActionType, hotDelta)
 		return fmt.Errorf("marshal interaction event: %w", err)
 	}
 
-	// 4. 以 videoID 为 Key 发 Kafka，保证同视频事件分区有序
+	// 5. 以 videoID 为 Key 发 Kafka，保证同视频事件分区有序
 	key := []byte(strconv.FormatUint(req.VideoID, 10))
 	if err := s.producer.Publish(ctx, s.topic, key, payload); err != nil {
+		s.undoFavoriteWrite(ctx, userID, req.VideoID, req.ActionType, hotDelta)
 		return fmt.Errorf("publish interaction: %w", err)
 	}
 	return nil
+}
+
+// undoFavoriteWrite 回滚点赞态；hotDelta≠0 时一并回滚热度。
+func (s *favoriteService) undoFavoriteWrite(ctx context.Context, userID, videoID uint64, actionType int8, hotDelta float64) {
+	undo := dto.FavoriteActionUnlike
+	if actionType == dto.FavoriteActionUnlike {
+		undo = dto.FavoriteActionLike
+	}
+	_, _ = s.interact.LikeOrUnlike(ctx, userID, videoID, undo)
+	if hotDelta != 0 {
+		_ = s.interact.IncrHotRank(ctx, videoID, -hotDelta)
+	}
 }
 
 // FavoriteList 返回目标用户喜欢的视频列表，并填充观众点赞/关注与实时计数。

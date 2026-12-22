@@ -99,6 +99,14 @@ func Run() error {
 		return fmt.Errorf("bootstrap elasticsearch: %w", err)
 	}
 
+	// 热度榜为空时从 MySQL 灌入；已有数据不重写
+	if err := interact.BootstrapHotRank(bootCtx, videoRepo.ListAfterID); err != nil {
+		_ = database.Close(db)
+		_ = redispkg.Close(rdb)
+		_ = producer.Close()
+		return fmt.Errorf("bootstrap hot rank: %w", err)
+	}
+
 	topic := cfg.Kafka.InteractionTopic
 	searchSyncTopic := cfg.Kafka.SearchSyncTopic
 
@@ -113,7 +121,7 @@ func Run() error {
 	)
 	favSvc := service.NewFavoriteService(favRepo, followRepo, userCache, videoCache, interact, producer, topic)
 	followSvc := service.NewRelationService(followRepo, userRepo, userCache)
-	commentSvc := service.NewCommentService(commentRepo, userCache, videoCache, interact, producer, topic)
+	commentSvc := service.NewCommentService(commentRepo, userCache, videoCache, interact)
 	searchSvc := service.NewSearchService(searchIdx, userCache, videoCache, interact, followRepo)
 
 	r := gin.Default()
@@ -182,15 +190,21 @@ func (a *App) shutdown() error {
 	if err := a.srv.Shutdown(ctx); err != nil {
 		return fmt.Errorf("shutdown server: %w", err)
 	}
-	if err := a.worker.Close(); err != nil {
-		log.Printf("interaction consumer close: %v", err)
+
+	// Kafka Close 可能阻塞；后台关，最多等 2s
+	done := make(chan struct{})
+	go func() {
+		_ = a.worker.Close()
+		_ = a.searchSyncWorker.Close()
+		_ = a.producer.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		log.Printf("kafka close timeout, continue shutdown")
 	}
-	if err := a.searchSyncWorker.Close(); err != nil {
-		log.Printf("search sync consumer close: %v", err)
-	}
-	if err := a.producer.Close(); err != nil {
-		log.Printf("kafka producer close: %v", err)
-	}
+
 	if err := redispkg.Close(a.rdb); err != nil {
 		log.Printf("redis close: %v", err)
 	}

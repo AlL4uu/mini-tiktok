@@ -2,21 +2,16 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"strings"
+	"unicode/utf8"
+
 	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
 	"mini-tiktok/internal/model"
-	kafkapkg "mini-tiktok/internal/pkg/kafka"
 	"mini-tiktok/internal/repository"
-	"strconv"
-	"strings"
-	"time"
-	"unicode/utf8"
-
-	"github.com/google/uuid"
 )
 
 const (
@@ -36,14 +31,12 @@ type CommentService interface {
 }
 
 // commentService 评论业务服务（发表/删除/列表）。
-// 评论本体同步写 MySQL；发表成功后异步投 Kafka，仅供消费者刷热度。
+// 评论本体同步写 MySQL；热度在写路径同步更新。
 type commentService struct {
 	commentRepo repository.CommentRepository
 	userCache   *cache.UserCache
 	videoCache  *cache.VideoCache
 	interact    *cache.InteractionCache
-	producer    *kafkapkg.Producer
-	topic       string
 }
 
 func NewCommentService(
@@ -51,16 +44,12 @@ func NewCommentService(
 	userCache *cache.UserCache,
 	videoCache *cache.VideoCache,
 	interact *cache.InteractionCache,
-	producer *kafkapkg.Producer,
-	topic string,
 ) CommentService {
 	return &commentService{
 		commentRepo: commentRepo,
 		userCache:   userCache,
 		videoCache:  videoCache,
 		interact:    interact,
-		producer:    producer,
-		topic:       topic,
 	}
 }
 
@@ -114,14 +103,13 @@ func (s *commentService) CommentAction(ctx context.Context, userID uint64, req *
 	if err != nil {
 		return nil, fmt.Errorf("get video: %w", err)
 	}
-	video, ok := videos[req.VideoID]
-	if !ok {
+	if _, ok := videos[req.VideoID]; !ok {
 		return nil, ErrVideoNotFound
 	}
 
 	switch req.ActionType {
 	case dto.CommentActionCreate:
-		return s.create(ctx, userID, video.AuthorID, req)
+		return s.create(ctx, userID, req)
 	case dto.CommentActionDelete:
 		return nil, s.delete(ctx, userID, req)
 	default:
@@ -129,7 +117,7 @@ func (s *commentService) CommentAction(ctx context.Context, userID uint64, req *
 	}
 }
 
-func (s *commentService) create(ctx context.Context, userID, authorID uint64, req *dto.CommentActionReq) (*dto.CommentItem, error) {
+func (s *commentService) create(ctx context.Context, userID uint64, req *dto.CommentActionReq) (*dto.CommentItem, error) {
 	text := strings.TrimSpace(req.CommentText)
 	n := utf8.RuneCountInString(text)
 	if n < minCommentLen || n > maxCommentLen {
@@ -144,8 +132,9 @@ func (s *commentService) create(ctx context.Context, userID, authorID uint64, re
 	if err := s.interact.IncrCommentCount(ctx, req.VideoID, 1); err != nil {
 		log.Printf("incr comment_count video=%d: %v", req.VideoID, err)
 	}
-
-	s.publishCommentEvent(ctx, userID, req.VideoID, authorID)
+	if err := s.interact.IncrHotRank(ctx, req.VideoID, cache.HotRankCommentDelta); err != nil {
+		log.Printf("incr hot rank comment video=%d: %v", req.VideoID, err)
+	}
 
 	profiles, err := s.userCache.BatchGet(ctx, []uint64{userID})
 	if err != nil {
@@ -157,26 +146,6 @@ func (s *commentService) create(ctx context.Context, userID, authorID uint64, re
 	}
 	item := toCommentItem(c, profile)
 	return &item, nil
-}
-
-func (s *commentService) publishCommentEvent(ctx context.Context, userID, videoID, authorID uint64) {
-	event := dto.InteractionEvent{
-		EventID:   uuid.NewString(),
-		EventType: dto.EventTypeComment,
-		UserID:    userID,
-		VideoID:   videoID,
-		AuthorID:  authorID,
-		Timestamp: time.Now().UnixMilli(),
-	}
-	payload, err := json.Marshal(event)
-	if err != nil {
-		log.Printf("marshal comment event video=%d: %v", videoID, err)
-		return
-	}
-	key := []byte(strconv.FormatUint(videoID, 10))
-	if err := s.producer.Publish(ctx, s.topic, key, payload); err != nil {
-		log.Printf("publish comment event video=%d: %v", videoID, err)
-	}
 }
 
 func (s *commentService) delete(ctx context.Context, userID uint64, req *dto.CommentActionReq) error {
@@ -193,6 +162,9 @@ func (s *commentService) delete(ctx context.Context, userID uint64, req *dto.Com
 
 	if err := s.interact.IncrCommentCount(ctx, req.VideoID, -1); err != nil {
 		log.Printf("decr comment_count video=%d: %v", req.VideoID, err)
+	}
+	if err := s.interact.IncrHotRank(ctx, req.VideoID, -cache.HotRankCommentDelta); err != nil {
+		log.Printf("decr hot rank comment video=%d: %v", req.VideoID, err)
 	}
 	return nil
 }

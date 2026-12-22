@@ -14,20 +14,14 @@ import (
 	"github.com/segmentio/kafka-go"
 )
 
-const (
-	hotRankLikeDelta    = 2.0
-	hotRankUnlikeDelta  = -2.0
-	hotRankCommentDelta = 5.0
-)
-
-// InteractionConsumer 异步消费互动事件：幂等去重 → MySQL 落库 → 刷新热度榜。
+// InteractionConsumer 异步消费互动事件：幂等去重 → MySQL 落库。
+// 热度榜已在点赞/评论写路径同步更新，此处不再 IncrHotRank，避免双计。
 type InteractionConsumer struct {
 	consumer *kafkapkg.Consumer
 	favRepo  repository.FavoriteRepository
 	interact *cache.InteractionCache
 }
 
-// NewInteractionConsumer 组装互动消费者（Reader + 落库 Repo + 热度/去重缓存）。
 func NewInteractionConsumer(
 	consumer *kafkapkg.Consumer,
 	favRepo repository.FavoriteRepository,
@@ -52,6 +46,7 @@ func (w *InteractionConsumer) Run(ctx context.Context) {
 
 	log.Printf("interaction consumer started")
 	for {
+		// 1. 拉取一条（ctx 取消则退出）
 		msg, err := reader.FetchMessage(ctx)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -62,6 +57,7 @@ func (w *InteractionConsumer) Run(ctx context.Context) {
 			continue
 		}
 
+		// 2. 处理失败不 Commit，等 Kafka 重投；成功才提交 offset
 		if err := w.handle(ctx, msg); err != nil {
 			log.Printf("interaction handle offset=%d: %v", msg.Offset, err)
 			continue
@@ -72,7 +68,9 @@ func (w *InteractionConsumer) Run(ctx context.Context) {
 	}
 }
 
+// handle 解析事件、幂等抢占后执行落库。
 func (w *InteractionConsumer) handle(ctx context.Context, msg kafka.Message) error {
+	// 1. 反序列化；坏 JSON 直接跳过并让上层 Commit，避免毒丸堵分区
 	var event dto.InteractionEvent
 	if err := json.Unmarshal(msg.Value, &event); err != nil {
 		log.Printf("interaction bad json: %v", err)
@@ -83,6 +81,7 @@ func (w *InteractionConsumer) handle(ctx context.Context, msg kafka.Message) err
 		return nil
 	}
 
+	// 2. SetNX 去重：已处理过则静默成功
 	claimed, err := w.interact.TryClaimEvent(ctx, event.EventID)
 	if err != nil {
 		return err
@@ -91,6 +90,7 @@ func (w *InteractionConsumer) handle(ctx context.Context, msg kafka.Message) err
 		return nil
 	}
 
+	// 3. 落库；失败则释放 dedup，允许重投
 	if err := w.apply(ctx, event); err != nil {
 		w.interact.ReleaseEvent(ctx, event.EventID)
 		return err
@@ -98,21 +98,16 @@ func (w *InteractionConsumer) handle(ctx context.Context, msg kafka.Message) err
 	return nil
 }
 
+// apply 按事件类型同步 MySQL（热度已在写路径更新）。
 func (w *InteractionConsumer) apply(ctx context.Context, event dto.InteractionEvent) error {
 	switch event.EventType {
 	case dto.EventTypeLike:
-		if err := w.favRepo.Like(ctx, event.UserID, event.VideoID, event.AuthorID); err != nil {
-			return err
-		}
-		return w.interact.IncrHotRank(ctx, event.VideoID, hotRankLikeDelta)
+		return w.favRepo.Like(ctx, event.UserID, event.VideoID, event.AuthorID)
 	case dto.EventTypeUnlike:
-		if err := w.favRepo.Unlike(ctx, event.UserID, event.VideoID, event.AuthorID); err != nil {
-			return err
-		}
-		return w.interact.IncrHotRank(ctx, event.VideoID, hotRankUnlikeDelta)
+		return w.favRepo.Unlike(ctx, event.UserID, event.VideoID, event.AuthorID)
 	case dto.EventTypeComment:
-		// 评论事件暂只刷热度（+5）；评论本体仍由同步路径写库
-		return w.interact.IncrHotRank(ctx, event.VideoID, hotRankCommentDelta)
+		// 历史消息：热度已改为写路径同步，这里幂等跳过
+		return nil
 	default:
 		log.Printf("interaction unknown type=%s event_id=%s", event.EventType, event.EventID)
 		return nil
