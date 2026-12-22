@@ -22,6 +22,12 @@ kafka:
     - localhost:9094
   group_id: tiktok-interaction
   interaction_topic: tiktok.interaction
+  search_sync_topic: tiktok.search.sync
+  search_sync_group_id: tiktok-search-sync
+
+elasticsearch:
+  addresses:
+    - http://localhost:9200
 
 minio:
   endpoint: localhost:9000

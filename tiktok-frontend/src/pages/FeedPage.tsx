@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { Swiper, SwiperSlide } from 'swiper/react'
 import type { Swiper as SwiperType } from 'swiper'
 import { api } from '../api/endpoints'
@@ -100,6 +101,12 @@ export function FeedPage() {
             </button>
           ))}
         </div>
+        <Link to="/search" className="feed-search-btn" aria-label="搜索">
+          <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden>
+            <circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" strokeWidth="2" />
+            <path d="M16.2 16.2 20 20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+          </svg>
+        </Link>
       </header>
 
       {videos.length === 0 && !loading && (

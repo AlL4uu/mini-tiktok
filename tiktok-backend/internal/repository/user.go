@@ -18,6 +18,7 @@ type UserRepository interface {
 	GetByUsername(ctx context.Context, username string) (*model.User, error)
 	GetByID(ctx context.Context, id uint64) (*model.User, error)
 	GetByIDs(ctx context.Context, ids []uint64) ([]*model.User, error)
+	ListAfterID(ctx context.Context, afterID uint64, limit int) ([]*model.User, error)
 	UpdatePasswordHash(ctx context.Context, userID uint64, passwordHash string) error
 	UpdateAvatar(ctx context.Context, userID uint64, avatarURL string) error
 }
@@ -89,6 +90,20 @@ func (repo *userRepository) GetByIDs(ctx context.Context, ids []uint64) ([]*mode
 	}
 	var users []*model.User
 	err := repo.db.WithContext(ctx).Where("id IN ?", ids).Find(&users).Error
+	return users, err
+}
+
+// ListAfterID 按主键游标分页列出用户（ES 冷启动灌库用）。
+func (repo *userRepository) ListAfterID(ctx context.Context, afterID uint64, limit int) ([]*model.User, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	var users []*model.User
+	err := repo.db.WithContext(ctx).
+		Where("id > ?", afterID).
+		Order("id ASC").
+		Limit(limit).
+		Find(&users).Error
 	return users, err
 }
 

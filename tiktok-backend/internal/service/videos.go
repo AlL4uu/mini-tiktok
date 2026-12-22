@@ -7,6 +7,7 @@ import (
 	"mini-tiktok/internal/cache"
 	"mini-tiktok/internal/dto"
 	"mini-tiktok/internal/model"
+	kafkapkg "mini-tiktok/internal/pkg/kafka"
 	"mini-tiktok/internal/pkg/storage"
 	"mini-tiktok/internal/repository"
 	"os"
@@ -26,14 +27,16 @@ type VideoService interface {
 
 // videoService 视频业务服务（投稿/Feed/作品列表）；启动时探测 ffmpeg。
 type videoService struct {
-	store      storage.ObjectStorage
-	repo       repository.VideoRepository
-	favRepo    repository.FavoriteRepository
-	followRepo repository.RelationRepository
-	userCache  *cache.UserCache
-	videoCache *cache.VideoCache
-	interact   *cache.InteractionCache
-	hasFFmpeg  bool // 启动时 LookPath 一次；未安装则跳过抽帧，避免每次白跑 exec
+	store           storage.ObjectStorage
+	repo            repository.VideoRepository
+	favRepo         repository.FavoriteRepository
+	followRepo      repository.RelationRepository
+	userCache       *cache.UserCache
+	videoCache      *cache.VideoCache
+	interact        *cache.InteractionCache
+	producer        *kafkapkg.Producer
+	searchSyncTopic string
+	hasFFmpeg       bool // 启动时 LookPath 一次；未安装则跳过抽帧，避免每次白跑 exec
 }
 
 func NewVideoService(
@@ -44,17 +47,21 @@ func NewVideoService(
 	userCache *cache.UserCache,
 	videoCache *cache.VideoCache,
 	interact *cache.InteractionCache,
+	producer *kafkapkg.Producer,
+	searchSyncTopic string,
 ) VideoService {
 	_, err := exec.LookPath("ffmpeg")
 	return &videoService{
-		store:      store,
-		repo:       repo,
-		favRepo:    favRepo,
-		followRepo: followRepo,
-		userCache:  userCache,
-		videoCache: videoCache,
-		interact:   interact,
-		hasFFmpeg:  err == nil,
+		store:           store,
+		repo:            repo,
+		favRepo:         favRepo,
+		followRepo:      followRepo,
+		userCache:       userCache,
+		videoCache:      videoCache,
+		interact:        interact,
+		producer:        producer,
+		searchSyncTopic: searchSyncTopic,
+		hasFFmpeg:       err == nil,
 	}
 }
 
@@ -156,6 +163,19 @@ func (s *videoService) PublishVideo(ctx context.Context, req dto.PublishReq) (*d
 			return nil, fmt.Errorf("add hot rank: %w", err)
 		}
 	}
+
+	// 异步同步 ES：发 Kafka，失败只打日志，不阻断投稿。
+	authorUsername := ""
+	if s.userCache != nil {
+		if authors, getErr := s.userCache.BatchGet(ctx, []uint64{req.AuthorID}); getErr == nil {
+			if a, ok := authors[req.AuthorID]; ok {
+				authorUsername = a.Username
+			}
+		}
+	}
+	publishSearchSync(ctx, s.producer, s.searchSyncTopic, newVideoSearchSync(
+		video.ID, video.AuthorID, video.Title, authorUsername,
+	))
 
 	return &dto.PublishResp{
 		VideoID:  video.ID,

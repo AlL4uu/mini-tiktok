@@ -1,4 +1,13 @@
-import type { AuthData, Comment, FeedData, UpdateAvatarData, User, Video } from '../types/api'
+import type {
+  AuthData,
+  Comment,
+  FeedData,
+  SearchUsersData,
+  SearchVideosData,
+  UpdateAvatarData,
+  User,
+  Video,
+} from '../types/api'
 import { ApiError } from './client'
 
 const SAMPLE_COVER = '/feed-cover.jpg'
@@ -357,5 +366,55 @@ export const mockApi = {
       .filter((k) => k.endsWith(`:${userId}`))
       .map((k) => Number(k.split(':')[0]))
     return { user_list: ids.map((id) => withViewerFlags(findUser(id), currentUserId)) }
+  },
+
+  async searchUsers(keyword: string, page = 1, size = 10): Promise<SearchUsersData> {
+    await delay(220)
+    const q = keyword.trim().toLowerCase()
+    if (!q) return { user_list: [], has_more: false }
+    const all = db.users
+      .filter((u) => u.username.toLowerCase().includes(q))
+      .map((u) => withViewerFlags(u, currentUserId))
+    const start = Math.max(0, (page - 1) * size)
+    const user_list = all.slice(start, start + size)
+    return { user_list, has_more: start + user_list.length < all.length }
+  },
+
+  async searchVideos(keyword: string, page = 1, size = 10): Promise<SearchVideosData> {
+    await delay(220)
+    const q = keyword.trim().toLowerCase()
+    if (!q) return { video_list: [], has_more: false }
+    const all = db.videos
+      .filter(
+        (v) =>
+          v.title.toLowerCase().includes(q) ||
+          v.author.username.toLowerCase().includes(q),
+      )
+      .sort((a, b) => b.favorite_count - a.favorite_count)
+      .map((v) => {
+        const item = withVideoFlags(v, currentUserId)
+        const idx = item.title.toLowerCase().indexOf(q)
+        if (idx >= 0) {
+          const end = idx + q.length
+          item.title =
+            item.title.slice(0, idx) +
+            '<em>' +
+            item.title.slice(idx, end) +
+            '</em>' +
+            item.title.slice(end)
+        }
+        return item
+      })
+    const start = Math.max(0, (page - 1) * size)
+    const video_list = all.slice(start, start + size)
+    return { video_list, has_more: start + video_list.length < all.length }
+  },
+
+  async hotRank(limit = 10): Promise<Video[]> {
+    await delay(160)
+    return [...db.videos]
+      .sort((a, b) => b.favorite_count - a.favorite_count || b.created_at - a.created_at)
+      .slice(0, limit)
+      .map((v) => withVideoFlags(v, currentUserId))
   },
 }
