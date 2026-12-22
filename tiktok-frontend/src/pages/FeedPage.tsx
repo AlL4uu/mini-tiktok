@@ -5,6 +5,7 @@ import type { Swiper as SwiperType } from 'swiper'
 import { api } from '../api/endpoints'
 import { handleApiError } from '../api/client'
 import { useAuth } from '../auth/AuthContext'
+import { FEED_REFRESH_DONE_EVENT, FEED_REFRESH_EVENT } from '../components/BottomNav'
 import { VideoSlide } from '../components/VideoSlide'
 import type { Video } from '../types/api'
 import 'swiper/css'
@@ -52,6 +53,7 @@ export function FeedPage() {
   )
 
   useEffect(() => {
+    loadingRef.current = false
     setActiveIndex(0)
     setVideos([])
     setNextTime(undefined)
@@ -59,6 +61,22 @@ export function FeedPage() {
     swiperRef.current?.slideTo(0, 0)
     void load(undefined, true)
   }, [channel, load])
+
+  // 底栏双击首页：只替换数据，不清空列表，避免整页闪屏
+  useEffect(() => {
+    const onRefresh = async () => {
+      loadingRef.current = false
+      try {
+        await load(undefined, true)
+        setActiveIndex(0)
+        swiperRef.current?.slideTo(0, 0)
+      } finally {
+        window.dispatchEvent(new Event(FEED_REFRESH_DONE_EVENT))
+      }
+    }
+    window.addEventListener(FEED_REFRESH_EVENT, onRefresh)
+    return () => window.removeEventListener(FEED_REFRESH_EVENT, onRefresh)
+  }, [load])
 
   function onSlideChange(swiper: SwiperType) {
     setActiveIndex(swiper.activeIndex)

@@ -362,50 +362,6 @@ func (c *InteractionCache) ReleaseEvent(ctx context.Context, eventID string) {
 	_ = c.rdb.Del(ctx, kafkaDedupKey(eventID)).Err()
 }
 
-// IncrHotRank 给热度榜 ZSet 加减分（点赞 ±2、评论 +5）。
-func (c *InteractionCache) IncrHotRank(ctx context.Context, videoID uint64, delta float64) error {
-	if c == nil || videoID == 0 || delta == 0 {
-		return nil
-	}
-	return c.rdb.ZIncrBy(ctx, feedHotRankKey, delta, strconv.FormatUint(videoID, 10)).Err()
-}
-
-// AddToHotRank 投稿成功后入榜（NX，score=0）；已在榜则不覆盖已有热度。
-func (c *InteractionCache) AddToHotRank(ctx context.Context, videoID uint64) error {
-	if c == nil || videoID == 0 {
-		return nil
-	}
-	return c.rdb.ZAddArgs(ctx, feedHotRankKey, redis.ZAddArgs{
-		NX: true,
-		Members: []redis.Z{{
-			Score:  0,
-			Member: strconv.FormatUint(videoID, 10),
-		}},
-	}).Err()
-}
-
-// ListHotVideoIDs 按热度倒序取一页视频 ID；offset 为 ZSET 下标起点。
-func (c *InteractionCache) ListHotVideoIDs(ctx context.Context, offset, limit int64) ([]uint64, error) {
-	if c == nil || limit <= 0 {
-		return nil, nil
-	}
-	if offset < 0 {
-		offset = 0
-	}
-	members, err := c.rdb.ZRevRange(ctx, feedHotRankKey, offset, offset+limit-1).Result()
-	if err != nil {
-		return nil, fmt.Errorf("zrevrange hot rank: %w", err)
-	}
-	out := make([]uint64, 0, len(members))
-	for _, m := range members {
-		id, err := strconv.ParseUint(m, 10, 64)
-		if err != nil || id == 0 {
-			continue
-		}
-		out = append(out, id)
-	}
-	return out, nil
-}
 
 // ======================================== 小工具 ========================================
 
